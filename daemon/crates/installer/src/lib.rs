@@ -323,6 +323,7 @@ impl Module for InstallerModule {
                     experimental_board: board,
                     daemon_binary: std::env::current_exe().ok(),
                     skip_steps: request.skip_steps,
+                    module_dir: None,
                 };
 
                 let action = plan.action;

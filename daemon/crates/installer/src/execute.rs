@@ -38,6 +38,9 @@ pub struct ExecuteContext {
     /// or the `modprobe` that loads the new module would leave a half
     /// install behind and call it a success.
     pub skip_steps: Vec<String>,
+    /// Where loaded modules are listed; `/sys/module` when unset. Only
+    /// tests point it elsewhere.
+    pub module_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,6 +180,14 @@ pub fn execute_watched(
             match run_step(step, env, context) {
                 // Real-run detail is command output / OS text: verbatim.
                 Ok(detail) => result(step, StepStatus::Ok, Msg::literal(detail)),
+                // `modprobe -r` also unloads hp-wmi's dependencies, and
+                // exits 1 when one of them is held by another driver
+                // (led_class_multicolor by rtw89 Wi-Fi, for one) - after
+                // hp-wmi itself is already gone. The unload this step is
+                // for did happen, so it is not reported as one that didn't.
+                Err(e) if step.id == "modprobe-remove" && !hp_wmi_loaded(context) => {
+                    result(step, StepStatus::Ok, Msg::literal(e))
+                }
                 Err(e) if step.optional => result(step, StepStatus::Warned, Msg::literal(e)),
                 Err(e) => {
                     failed = true;
@@ -247,6 +258,15 @@ fn run_step(step: &Step, env: &Environment, context: &ExecuteContext) -> Result<
         "remove-sleep-hook" => remove_sleep_hook(),
         other => Err(format!("no implementation for internal step '{other}'")),
     }
+}
+
+fn hp_wmi_loaded(context: &ExecuteContext) -> bool {
+    context
+        .module_dir
+        .as_deref()
+        .unwrap_or(Path::new("/sys/module"))
+        .join("hp_wmi")
+        .exists()
 }
 
 fn run_command(command: &[String]) -> Result<String, String> {
@@ -988,13 +1008,32 @@ mod tests {
             needs_root: true,
         };
 
-        let report = execute(&plan, &ready_env(), &ExecuteContext::default(), false);
+        // Still listed after the failed unload: the old module stayed.
+        let modules = dir.join("module");
+        fs::create_dir_all(modules.join("hp_wmi")).unwrap();
+        let context = ExecuteContext {
+            module_dir: Some(modules.clone()),
+            ..ExecuteContext::default()
+        };
+
+        let report = execute(&plan, &ready_env(), &context, false);
 
         assert_eq!(report.results[0].status, StepStatus::Warned);
         assert_eq!(report.results[1].status, StepStatus::Ok);
         assert!(
             !report.succeeded,
             "the old module was never unloaded, but the replacement was reported installed"
+        );
+
+        // Gone despite the exit code: `modprobe -r` unloaded hp-wmi and
+        // then failed on a dependency another driver still holds.
+        fs::remove_dir(modules.join("hp_wmi")).unwrap();
+        let report = execute(&plan, &ready_env(), &context, false);
+
+        assert_eq!(report.results[0].status, StepStatus::Ok);
+        assert!(
+            report.succeeded,
+            "hp-wmi was unloaded; a busy dependency is not a failed reload"
         );
         let _ = fs::remove_dir_all(dir);
     }

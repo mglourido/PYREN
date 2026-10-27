@@ -70,6 +70,7 @@ fn run_service_action(action: Action) -> ! {
         experimental_board: None,
         daemon_binary: std::env::current_exe().ok(),
         skip_steps: Vec::new(),
+        module_dir: None,
     };
     let report = execute(&plan, &env, &context, false);
 
