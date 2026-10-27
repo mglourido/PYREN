@@ -1165,6 +1165,7 @@
       "create-group": "Crear el grupo «{group}» que puede alcanzar el daemon",
       "write-unit": "Escribir /etc/systemd/system/pyren-daemon.service",
       "daemon-reload": "Recargar las unidades de systemd",
+      "restart": "Reiniciar el daemon al terminar la instalación, para que use el binario recién instalado",
       "enable": "Activar e iniciar el daemon al arrancar",
       "disable": "Parar el daemon y quitarlo del arranque",
       "remove-unit": "Borrar el archivo de unidad de systemd",

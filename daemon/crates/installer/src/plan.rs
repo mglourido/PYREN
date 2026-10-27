@@ -773,50 +773,81 @@ fn plan_install_service(env: &Environment) -> Plan {
          sudo usermod -aG {group} $USER (then log out and back in)."
     ));
 
+    let mut steps = vec![
+        Step::command(
+            "create-group",
+            msg!(
+                "installer.step.create-group",
+                { "group" => group.clone() },
+                "Create the '{group}' group that may reach the daemon"
+            ),
+            &["groupadd", "-f", &group],
+        ),
+        Step::internal(
+            "write-unit",
+            msg!(
+                "installer.step.write-unit",
+                "Write /etc/systemd/system/pyren-daemon.service"
+            ),
+        ),
+        // Optional: the daemon works without it, and a machine whose
+        // /usr is read-only should still get a service.
+        Step::internal(
+            "write-sleep-hook",
+            msg!(
+                "installer.step.write-sleep-hook",
+                "Install the suspend hook for the keyboard lights' power animation"
+            ),
+        )
+        .optional(),
+        Step::command(
+            "daemon-reload",
+            msg!("installer.step.daemon-reload", "Reload systemd units"),
+            &["systemctl", "daemon-reload"],
+        ),
+        Step::command(
+            "enable",
+            msg!(
+                "installer.step.enable",
+                "Enable and start the daemon at boot"
+            ),
+            &["systemctl", "enable", "--now", "pyren-daemon.service"],
+        ),
+    ];
+
+    // An update replaces the binary under a daemon that keeps running the
+    // old one, and `enable --now` leaves a running unit alone. Only for an
+    // update: a first install was just started by `enable`.
+    //
+    // Scheduled rather than run: this plan can be run by the daemon being
+    // restarted, and a restart now would kill it before the install had
+    // finished and its report had reached the app. A transient timer lives
+    // outside the daemon's cgroup, so it fires after the daemon is done.
+    if env.service_installed {
+        steps.push(
+            Step::command(
+                "restart",
+                msg!(
+                    "installer.step.restart",
+                    "Restart the daemon once the install has finished, so it runs the binary just installed"
+                ),
+                &[
+                    "systemd-run",
+                    "--on-active=3",
+                    "--",
+                    "systemctl",
+                    "try-restart",
+                    "pyren-daemon.service",
+                ],
+            )
+            .optional(),
+        );
+    }
+
     Plan {
         action: Action::InstallService,
         strategy: None,
-        steps: vec![
-            Step::command(
-                "create-group",
-                msg!(
-                    "installer.step.create-group",
-                    { "group" => group.clone() },
-                    "Create the '{group}' group that may reach the daemon"
-                ),
-                &["groupadd", "-f", &group],
-            ),
-            Step::internal(
-                "write-unit",
-                msg!(
-                    "installer.step.write-unit",
-                    "Write /etc/systemd/system/pyren-daemon.service"
-                ),
-            ),
-            // Optional: the daemon works without it, and a machine whose
-            // /usr is read-only should still get a service.
-            Step::internal(
-                "write-sleep-hook",
-                msg!(
-                    "installer.step.write-sleep-hook",
-                    "Install the suspend hook for the keyboard lights' power animation"
-                ),
-            )
-            .optional(),
-            Step::command(
-                "daemon-reload",
-                msg!("installer.step.daemon-reload", "Reload systemd units"),
-                &["systemctl", "daemon-reload"],
-            ),
-            Step::command(
-                "enable",
-                msg!(
-                    "installer.step.enable",
-                    "Enable and start the daemon at boot"
-                ),
-                &["systemctl", "enable", "--now", "pyren-daemon.service"],
-            ),
-        ],
+        steps,
         blockers: Vec::new(),
         warnings,
         needs_root: true,
@@ -1428,6 +1459,41 @@ mod tests {
             "must exist before the daemon starts"
         );
         assert!(plan.warnings.iter().any(|w| w.contains("usermod -aG")));
+    }
+
+    /// An update replaces the binary, but `enable --now` leaves a running
+    /// daemon alone: without the restart it keeps running the old one.
+    #[test]
+    fn updating_the_service_restarts_the_daemon_after_the_install() {
+        let mut env = ready_env();
+        env.service_installed = true;
+        let plan = plan(&env, Action::InstallService, PlanOptions::default());
+
+        let step = plan.steps.last().expect("steps");
+        assert_eq!(
+            step.id, "restart",
+            "must be the last thing the install does"
+        );
+        assert_eq!(
+            step.command,
+            [
+                "systemd-run",
+                "--on-active=3",
+                "--",
+                "systemctl",
+                "try-restart",
+                "pyren-daemon.service"
+            ]
+        );
+        assert!(step.optional);
+    }
+
+    /// A first install has no old daemon to replace: `enable --now` just
+    /// started the new one.
+    #[test]
+    fn a_first_service_install_does_not_restart_the_daemon() {
+        let plan = plan(&ready_env(), Action::InstallService, PlanOptions::default());
+        assert!(!ids(&plan).contains(&"restart"));
     }
 
     #[test]
