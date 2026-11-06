@@ -65,6 +65,13 @@ unaffected.
   --needed webkit2gtk-4.1 gtk4 gtk4-layer-shell librsvg`).
 - Optional: `acpi_call` for the lightbar and the fan cleaner; the NVIDIA
   driver (with `libnvidia-ml`) for GPU tuning.
+- Optional: **libayatana-appindicator** for the tray icon (Arch:
+  `libayatana-appindicator`, Fedora: `libayatana-appindicator-gtk3`,
+  Debian/Ubuntu: `libayatana-appindicator3-1`). `install.sh` does not
+  install it. Without it Pyren runs with no tray icon: the window always
+  opens at launch, and closing it quits even with "close to tray" on. Many
+  desktops already have it; a bare compositor (Hyprland, Sway) often does
+  not.
 
 ### Options
 

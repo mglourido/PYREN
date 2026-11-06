@@ -812,6 +812,38 @@ fn tray_labels() -> (&'static str, &'static str) {
     }
 }
 
+/// The names `libappindicator-sys` tries, in its order. Kept in step with
+/// it by hand: a name it gained and this lacks would only make the check
+/// stricter than the loader, never let the panic through.
+const TRAY_LIBRARIES: [&str; 4] = [
+    "libayatana-appindicator3.so.1",
+    "libappindicator3.so.1",
+    "libayatana-appindicator3.so",
+    "libappindicator3.so",
+];
+
+/// Whether any library the tray can be drawn with is installed.
+fn tray_library_present() -> bool {
+    TRAY_LIBRARIES.iter().any(|name| {
+        let name = std::ffi::CString::new(*name).expect("no NUL in a library name");
+        // SAFETY: a valid C string; the handle is closed straight away, and
+        // the tray loads the library again itself when it is built.
+        unsafe {
+            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                return false;
+            }
+            libc::dlclose(handle);
+            true
+        }
+    })
+}
+
+/// Whether this run has a tray icon to come back through. Set once, in
+/// `setup`; until then (and whenever building it failed) closing the
+/// window quits, because hiding it would leave nothing to reopen it with.
+static HAS_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Brings the window back from hidden, minimised, or merely buried.
 ///
 /// All three, in that order, because "show me Pyren" is one gesture and the
@@ -834,6 +866,19 @@ fn reveal_window(app: &tauri::AppHandle) {
 /// check that, which is why [`run`] shows the window anyway when this
 /// fails: an app hidden behind an icon nobody renders is unreachable.
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    // Checked first because the library is not linked but `dlopen`ed by
+    // `libappindicator-sys`, which *panics* when it is missing - aborting
+    // the whole app over an icon. A desktop that never pulled it in (a
+    // bare Hyprland, say) is a normal place to run Pyren, so its absence
+    // is an error to report, like any other tray failure, not a crash.
+    if !tray_library_present() {
+        return Err(tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "libayatana-appindicator3 is not installed \
+             (Arch: libayatana-appindicator, Fedora: libayatana-appindicator-gtk3, \
+             Debian/Ubuntu: libayatana-appindicator3-1)",
+        )));
+    }
     let (open, quit) = tray_labels();
     let open = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
@@ -1137,7 +1182,10 @@ pub fn run() {
         // away rather than at the next launch.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" && closes_to_tray() {
+                if window.label() == "main"
+                    && closes_to_tray()
+                    && HAS_TRAY.load(std::sync::atomic::Ordering::Relaxed)
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -1156,8 +1204,9 @@ pub fn run() {
             // yanked away. Which means every path out of this block has to
             // end in either a shown window or a working tray icon.
             let tray = build_tray(app);
-            if let Err(e) = &tray {
-                eprintln!("pyren: could not create the tray icon: {e}");
+            match &tray {
+                Ok(()) => HAS_TRAY.store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => eprintln!("pyren: no tray icon, so closing the window quits: {e}"),
             }
             if !starts_hidden() || tray.is_err() {
                 reveal_window(&app.handle().clone());

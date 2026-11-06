@@ -128,7 +128,7 @@ if [ -n "$libs_missing" ]; then
 release.sh: missing build libraries:$libs_missing
 
   Arch / CachyOS:  sudo pacman -S --needed webkit2gtk-4.1 gtk4 gtk4-layer-shell \\
-                     base-devel curl wget file openssl librsvg libappindicator-gtk3
+                     base-devel curl wget file openssl librsvg libayatana-appindicator
   Debian / Ubuntu: sudo apt install libwebkit2gtk-4.1-dev libgtk-4-dev \\
                      libgtk4-layer-shell-dev libayatana-appindicator3-dev librsvg2-dev
 

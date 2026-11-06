@@ -16,7 +16,7 @@
   webview). Arch/CachyOS:
   ```sh
   sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl \
-    appmenu-gtk-module gtk3 libappindicator-gtk3 librsvg
+    appmenu-gtk-module gtk3 libayatana-appindicator librsvg
   ```
   Other distros: <https://tauri.app/start/prerequisites/#linux>.
 - GTK 4 and gtk4-layer-shell, required to compile `osd/` — and *only*
