@@ -416,17 +416,34 @@ fn zone_enabled(zone: &Path) -> bool {
 }
 
 pub fn read(paths: &LimitPaths) -> Limits {
+    read_only(
+        paths,
+        &Limits {
+            pl1_uw: Some(0),
+            pl2_uw: Some(0),
+            pl4_uw: Some(0),
+        },
+    )
+}
+
+/// [`read`], for the constraints `wanted` has a value for and no other.
+///
+/// On a powercap zone backed by the MSR every constraint read is an
+/// `rdmsr` on the package's lead CPU - an interrupt to wake it if it is
+/// idle - so a watcher that only cares about some of them asks for those.
+pub(crate) fn read_only(paths: &LimitPaths, wanted: &Limits) -> Limits {
     let Some(zone) = paths.zone.as_deref() else {
         return Limits::default();
     };
-    let at = |label: &str| {
+    let at = |label: &str, wanted: Option<u64>| {
+        wanted?;
         let (_, usual, name) = CONSTRAINTS.iter().find(|(l, _, _)| *l == label)?;
         read_uw(zone, constraint_index(zone, name, *usual)?)
     };
     Limits {
-        pl1_uw: at("PL1"),
-        pl2_uw: at("PL2"),
-        pl4_uw: at("PL4"),
+        pl1_uw: at("PL1", wanted.pl1_uw),
+        pl2_uw: at("PL2", wanted.pl2_uw),
+        pl4_uw: at("PL4", wanted.pl4_uw),
     }
 }
 
@@ -686,6 +703,35 @@ mod tests {
             },
         );
         assert_eq!(applied, vec!["PL1=30W".to_string()]);
+    }
+
+    #[test]
+    fn a_limit_nobody_asked_about_is_not_read() {
+        let (dir, paths) = zone_fixture("read-only");
+        fs::write(
+            dir.join("constraint_0_power_limit_uw"),
+            (45 * W).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("constraint_1_power_limit_uw"),
+            (60 * W).to_string(),
+        )
+        .unwrap();
+
+        let only_pl2 = Limits {
+            pl2_uw: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_only(&paths, &only_pl2),
+            Limits {
+                pl2_uw: Some(60 * W),
+                ..Default::default()
+            }
+        );
+        assert_eq!(read_only(&paths, &Limits::default()), Limits::default());
+        assert_eq!(read(&paths).pl1_uw, Some(45 * W));
     }
 
     fn zone_fixture(tag: &str) -> (PathBuf, LimitPaths) {

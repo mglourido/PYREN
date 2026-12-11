@@ -63,13 +63,25 @@ pub(crate) struct Knobs {
 }
 
 impl Knobs {
-    /// Everything, as the machine has it now.
-    pub(crate) fn read(paths: &LimitPaths) -> Self {
+    /// The knobs `expected` watches, as the machine has them now; the
+    /// rest are left `None`, which is all [`examine`] looks at for them.
+    ///
+    /// Read once a second for the daemon's whole life, so nothing is read
+    /// that cannot change the answer: in a mode this daemon applied no
+    /// envelope for, that is every file but the firmware profile, and with
+    /// nothing written at all it is none of them.
+    pub(crate) fn read(paths: &LimitPaths, expected: &Knobs) -> Self {
         Self {
-            platform_profile: backend::read_platform_profile(),
-            energy_preference: backend::read_energy_preference(),
-            turbo: limits::read_turbo(paths),
-            limits: limits::read(paths),
+            platform_profile: expected
+                .platform_profile
+                .as_ref()
+                .and_then(|_| backend::read_platform_profile()),
+            energy_preference: expected
+                .energy_preference
+                .as_ref()
+                .and_then(|_| backend::read_energy_preference()),
+            turbo: expected.turbo.and_then(|_| limits::read_turbo(paths)),
+            limits: limits::read_only(paths, &expected.limits),
         }
     }
 }

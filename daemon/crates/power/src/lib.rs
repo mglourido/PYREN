@@ -1171,7 +1171,7 @@ fn watch_once(
     announce: &Announcer,
 ) -> Option<PowerMode> {
     let mut guard = lock(state);
-    let now = watch::Knobs::read(paths);
+    let now = watch::Knobs::read(paths, &guard.expected);
     let found = watch::examine(
         guard.mode,
         &guard.expected,
