@@ -140,6 +140,13 @@ fn read_mode() -> Result<(u8, Option<GpuMuxMode>), ModuleError> {
     Ok((raw, GpuMuxMode::from_index(raw)))
 }
 
+/// The MUX mode as the driver reports it now, for other modules that need
+/// to know whether the discrete GPU is switched off. `None` covers every
+/// way of not knowing: no such driver, no permission, an unknown byte.
+pub fn current_mode() -> Option<GpuMuxMode> {
+    read_mode().ok().and_then(|(_, mode)| mode)
+}
+
 fn write_mode(mode: GpuMuxMode) -> Result<(), ModuleError> {
     let path = mux_path();
     std::fs::write(&path, mode.index().to_string()).map_err(|e| write_error(&path, mode, e))

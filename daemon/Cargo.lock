@@ -346,6 +346,7 @@ dependencies = [
  "pyren-config",
  "pyren-core",
  "pyren-fan",
+ "pyren-gpu",
  "serde",
  "serde_json",
 ]

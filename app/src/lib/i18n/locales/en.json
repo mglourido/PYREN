@@ -1020,6 +1020,7 @@
     "err": {
       "badMode": "params.mode must be one of eco, balanced, performance, unlimited",
       "applyFailed": "no power mechanism could be applied: {detail}",
+      "needsDgpu": "{mode}: the firmware cannot change power modes while the GPU is in integrated-only mode. Switch the GPU to hybrid and restart.",
       "loadBand": "loadLow ({low}) has to be at least 0 and below loadHigh ({high})",
       "tempBand": "tempLowC ({low}) has to be below tempHighC ({high})",
       "batteryPercent": "batteryLowPercent has to be between 0 and 100, not {percent}",

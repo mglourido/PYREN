@@ -1020,6 +1020,7 @@
     "err": {
       "badMode": "params.mode debe ser uno de eco, balanced, performance, unlimited",
       "applyFailed": "no se pudo aplicar ningún mecanismo de energía: {detail}",
+      "needsDgpu": "{mode}: el firmware no puede cambiar el modo de energía mientras la GPU está en modo solo integrada. Cambia la GPU a híbrido y reinicia.",
       "loadBand": "loadLow ({low}) tiene que ser 0 o más y menor que loadHigh ({high})",
       "tempBand": "tempLowC ({low}) tiene que ser menor que tempHighC ({high})",
       "batteryPercent": "batteryLowPercent tiene que estar entre 0 y 100, no {percent}",

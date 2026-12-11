@@ -176,6 +176,12 @@ pub struct ApplyReport {
     /// after it (the envelope) may be applied as if it had.
     #[serde(skip)]
     pub(crate) rolled_back: bool,
+    /// The firmware refused its profile with `EINVAL` while the GPU MUX
+    /// reported integrated-only. Some HP firmware cannot change profiles
+    /// without the discrete GPU present, so the caller can say that
+    /// instead of passing a bare "Invalid argument" on.
+    #[serde(skip)]
+    pub(crate) refused_without_dgpu: bool,
 }
 
 impl ApplyReport {
@@ -348,6 +354,7 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
         failed: problems,
         expected: Knobs::default(),
         rolled_back: false,
+        refused_without_dgpu: false,
     };
     // auto-cpufreq's override is not part of `BackendState` (reading it is
     // a Python start-up), so it is only captured when it is about to move.
@@ -367,7 +374,8 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
                     // the EC's fan curve). An OS profile left in the new
                     // mode over a firmware still in the old one is a
                     // machine in neither, so the OS half is put back too.
-                    report.failed.push(format!("platform_profile: {e}"));
+                    report.refused_without_dgpu = e.without_dgpu;
+                    report.failed.push(format!("platform_profile: {}", e.text));
                     report
                         .failed
                         .extend(roll_back(&before, auto_cpufreq_before.as_deref(), &done));
@@ -416,15 +424,52 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
 /// Some firmware accepts the write and keeps its old profile - HP refuses
 /// `performance` on battery on some boards - and the kernel still reports
 /// success. The file afterwards is the only answer that means anything.
-fn write_platform_profile(profile: &str) -> Result<(), String> {
-    fs::write(platform_profile_path(), profile).map_err(|e| e.to_string())?;
-    match read_platform_profile() {
-        Some(now) if now == profile => Ok(()),
-        Some(now) => Err(format!("asked for {profile}, the firmware kept {now}")),
-        None => Err(format!(
-            "asked for {profile}, the firmware profile is unreadable afterwards"
-        )),
+fn write_platform_profile(profile: &str) -> Result<(), ProfileRefusal> {
+    if let Err(e) = fs::write(platform_profile_path(), profile) {
+        let without_dgpu = refused_without_dgpu(&e, pyren_gpu::current_mode());
+        let text = if without_dgpu {
+            format!(
+                "{e}; the GPU is in integrated-only mode, and this firmware cannot \
+                 change its profile without the discrete GPU - switch to hybrid and restart"
+            )
+        } else {
+            e.to_string()
+        };
+        return Err(ProfileRefusal { text, without_dgpu });
     }
+    let text = match read_platform_profile() {
+        Some(now) if now == profile => return Ok(()),
+        Some(now) => format!("asked for {profile}, the firmware kept {now}"),
+        None => format!("asked for {profile}, the firmware profile is unreadable afterwards"),
+    };
+    Err(ProfileRefusal {
+        text,
+        without_dgpu: false,
+    })
+}
+
+/// Why a firmware profile write did not take.
+struct ProfileRefusal {
+    text: String,
+    /// See [`ApplyReport::refused_without_dgpu`].
+    without_dgpu: bool,
+}
+
+/// Linux's `EINVAL`: what `hp-wmi` turns a firmware error code into.
+const EINVAL: i32 = 22;
+
+/// Whether a refused profile write is the firmware failing for want of a
+/// discrete GPU, judged by what the machine says and not by its model.
+///
+/// Measured on an OMEN whose MUX was set to integrated-only: the BIOS's
+/// set-performance-mode WMI method reads a symbol on the NVIDIA power
+/// controller's ACPI device, which the firmware leaves out when the dGPU
+/// is off. The method aborts (`AE_NOT_FOUND`), the WMI call returns an
+/// error code, and the driver reports `EINVAL` for every profile, on
+/// mains and on battery alike. `EINVAL` alone is not enough - the name
+/// could be wrong - so the MUX has to say integrated too.
+fn refused_without_dgpu(e: &std::io::Error, mux: Option<pyren_gpu::GpuMuxMode>) -> bool {
+    e.raw_os_error() == Some(EINVAL) && mux == Some(pyren_gpu::GpuMuxMode::Integrated)
 }
 
 /// Puts back what `done` changed, newest first, from the snapshot taken
@@ -1010,6 +1055,20 @@ mod tests {
             pick_platform_profile(PowerMode::Eco, &available).unwrap(),
             "low-power"
         );
+    }
+
+    #[test]
+    fn einval_with_the_dgpu_off_is_blamed_on_the_dgpu() {
+        use pyren_gpu::GpuMuxMode;
+        let einval = std::io::Error::from_raw_os_error(EINVAL);
+        assert!(refused_without_dgpu(&einval, Some(GpuMuxMode::Integrated)));
+        // The same refusal with the dGPU on, or nothing known about it,
+        // is some other problem and keeps its own text.
+        assert!(!refused_without_dgpu(&einval, Some(GpuMuxMode::Hybrid)));
+        assert!(!refused_without_dgpu(&einval, None));
+        // Integrated-only does not explain a write that failed otherwise.
+        let eacces = std::io::Error::from_raw_os_error(13);
+        assert!(!refused_without_dgpu(&eacces, Some(GpuMuxMode::Integrated)));
     }
 
     #[test]

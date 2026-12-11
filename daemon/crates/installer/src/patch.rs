@@ -167,10 +167,13 @@ static inline u8 pwm_to_rpm(u8 pwm, u8 max_rpm)
 /// The OMEN branch of `thermal_profile_setup` as upstream ships it: the
 /// initial write that re-syncs the firmware with its own profile is fatal.
 ///
-/// On board 8D2F (BIOS F.13, on battery) the firmware answers that write
-/// with `HPWMI_RET_INVALID_PARAMETERS`, the setup returns `-EINVAL`, and the
-/// probe ignores the error - so the machine has no
-/// `/sys/firmware/acpi/platform_profile` at all for the rest of the boot,
+/// On board 8D2F (BIOS F.13, GPU MUX in integrated-only mode) the firmware
+/// answers that write with `HPWMI_RET_INVALID_PARAMETERS`: its WMI method
+/// reads `\_SB.NPCF.DBAC`, the NVIDIA power controller's device, which is
+/// absent while the dGPU is off, and aborts with `AE_NOT_FOUND`. Every
+/// later profile write fails the same way, on mains or battery. The setup
+/// then returns `-EINVAL`, and the probe ignores the error - so the machine
+/// has no `/sys/firmware/acpi/platform_profile` at all for the rest of the boot,
 /// even once the charger is plugged in, and nothing in the log says why.
 /// Traced with `ftrace` on 2026-12-11: `platform_profile_omen_set_ec` →
 /// `hp_wmi_perform_query` ret `0x5` → `-22`.
@@ -193,9 +196,10 @@ const OMEN_PROFILE_SYNC_TOLERANT: &str = "\t\t/*
 \t\t * call thermal profile write command to ensure that the
 \t\t * firmware correctly sets the OEM variables
 \t\t *
-\t\t * Pyren: not fatal. Some firmware refuses this write (on battery,
-\t\t * HPWMI_RET_INVALID_PARAMETERS), and failing here left the machine
-\t\t * without a platform profile for the whole boot.
+\t\t * Pyren: not fatal. Some firmware refuses this write while the
+\t\t * discrete GPU is switched off (HPWMI_RET_INVALID_PARAMETERS), and
+\t\t * failing here left the machine without a platform profile for the
+\t\t * whole boot.
 \t\t */
 \t\terr = platform_profile_omen_set_ec(active_platform_profile);
 \t\tif (err < 0)

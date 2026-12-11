@@ -748,6 +748,12 @@ impl Module for PowerModule {
                     })?;
 
                 let report = self.choose(mode, "request");
+                if report.is_empty() && report.refused_without_dgpu {
+                    return Err(ModuleError::localised(
+                        ErrorKind::NotCapable,
+                        needs_dgpu(mode),
+                    ));
+                }
                 if report.is_empty() {
                     // Every mechanism needs root; an unprivileged daemon
                     // failing here is the expected case in development, so
@@ -1070,7 +1076,11 @@ fn supervise_once(
             announce.publish(mode, "auto", generation);
         } else {
             guard.refused_auto = Some(attempt);
-            let failure = auto_switch_failure(mode, &report.failed);
+            let failure = if report.refused_without_dgpu {
+                needs_dgpu(mode)
+            } else {
+                auto_switch_failure(mode, &report.failed)
+            };
             let text = failure.text.clone();
             guard.last_auto_switch = Some(failure);
             // The supervisor decides the same thing every tick while the
@@ -1117,6 +1127,18 @@ fn auto_switch_failure(mode: PowerMode, failed: &[String]) -> Msg {
             "{mode} failed: {failed}"
         )
     }
+}
+
+/// The firmware refused `mode` because the discrete GPU is switched off
+/// (see `backend::refused_without_dgpu`). Said as what to do about it:
+/// the raw `Invalid argument` gives nobody a way forward.
+fn needs_dgpu(mode: PowerMode) -> Msg {
+    msg!(
+        "power.err.needsDgpu",
+        { "mode" => format!("{mode:?}") },
+        "{mode}: the firmware cannot change power modes while the GPU is in integrated-only \
+         mode. Switch the GPU to hybrid and restart."
+    )
 }
 
 /// The watcher loop: [`watch_once`] every [`watch::INTERVAL`], for as long
@@ -1292,6 +1314,7 @@ fn apply_envelope(
         failed: Vec::new(),
         expected: watch::Knobs::default(),
         rolled_back: false,
+        refused_without_dgpu: false,
     };
 
     let tuning = config.tuning.get(mode);
