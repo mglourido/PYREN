@@ -232,6 +232,17 @@ impl Cycled {
     }
 }
 
+/// An auto-switch, and the circumstances that decide whether trying it
+/// again could go differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoAttempt {
+    mode: PowerMode,
+    on_battery: Option<bool>,
+    /// Whether the firmware profile exists: a driver installed or reloaded
+    /// since is a reason to try again.
+    firmware_profile: bool,
+}
+
 /// Shared between the IPC handlers and the supervisor thread.
 #[derive(Debug)]
 struct State {
@@ -247,6 +258,12 @@ struct State {
     /// that keeps deciding the same thing logs it once rather than every
     /// tick. Cleared by a switch that takes effect.
     last_auto_failure: Option<String>,
+    /// The last auto-switch the machine refused, and what it looked like
+    /// then. The same switch is not tried again until one of those
+    /// changes: on board 8D2F with the dGPU hidden, every attempt runs a
+    /// firmware method that aborts on a missing ACPI symbol, so retrying
+    /// each tick only spammed the kernel log and woke the EC for nothing.
+    refused_auto: Option<AutoAttempt>,
     /// Set when the last write to disk failed, so the UI can say the
     /// setting will not survive a restart instead of quietly losing it.
     last_save_error: Option<String>,
@@ -387,6 +404,7 @@ impl PowerModule {
             manual_override_at: None,
             last_auto_switch: None,
             last_auto_failure: None,
+            refused_auto: None,
             last_save_error: None,
             expected,
             expected_at: Instant::now(),
@@ -526,6 +544,9 @@ impl PowerModule {
         if manual {
             state.manual_override_at = Some(Instant::now());
             state.switcher.reset();
+            // Whatever the machine refused before, the user has just
+            // asked for something; the supervisor may try again.
+            state.refused_auto = None;
         }
         persist(&self.store, &mut state);
         drop(state);
@@ -764,6 +785,7 @@ impl Module for PowerModule {
                     state.switcher.reset();
                 }
                 state.config.auto = auto;
+                state.refused_auto = None;
                 persist(&self.store, &mut state);
                 Ok(saved_response(&state))
             }
@@ -973,12 +995,12 @@ fn supervise_once(
     announce: &Announcer,
     sensors: &Sensors,
 ) -> Duration {
-    let (interval, decision) = {
+    let (interval, decision, on_battery) = {
         let mut guard = lock(state);
         let interval = Duration::from_secs(guard.config.auto.interval_secs.max(1));
 
         if !guard.config.auto.enabled {
-            (interval, None)
+            (interval, None, None)
         } else {
             let supply = PowerSupplyState::read();
             let inputs = AutoInputs::sample(supply.on_battery, supply.battery_percent, sensors);
@@ -989,18 +1011,19 @@ fn supervise_once(
             // A manual choice suspends *refinement*, but not the answer
             // to the power source changing: plugging the machine in is
             // the user speaking too, and more recently.
-            match decision {
-                Some(d) if d.from_transition || d.from_heat => (interval, Some(d)),
+            let decision = match decision {
+                Some(d) if d.from_transition || d.from_heat => Some(d),
                 // While hot, don't reset: that would wipe the in-progress
                 // heat-confirmation count every tick and the step-down
                 // decision could never accumulate enough samples to fire.
                 other if manual_override_active(&guard) && !guard.switcher.is_hot() => {
                     guard.switcher.reset();
                     let _ = other;
-                    (interval, None)
+                    None
                 }
-                other => (interval, other),
-            }
+                other => other,
+            };
+            (interval, decision, supply.on_battery)
         }
     };
 
@@ -1010,7 +1033,15 @@ fn supervise_once(
         // the same thing whether the user picked it or the supervisor
         // did, or "Eco" would quietly be two different settings.
         let before = backend::read_state();
+        let attempt = AutoAttempt {
+            mode,
+            on_battery,
+            firmware_profile: before.platform_profile.is_some(),
+        };
         let mut guard = lock(state);
+        if !worth_trying(guard.refused_auto, attempt) {
+            return interval;
+        }
         let report = apply_profile(&before, mode, &mut guard.config, paths);
         guard.record_apply(&report);
         if !report.is_empty() {
@@ -1023,6 +1054,7 @@ fn supervise_once(
             log_info!("power auto-switch -> {mode:?} ({})", decision.reason);
             guard.last_auto_switch = Some(decision.reason);
             guard.last_auto_failure = None;
+            guard.refused_auto = None;
             // Only worth a disk write when the mode is meant to survive
             // a reboot; otherwise the supervisor would rewrite the file
             // every time conditions change.
@@ -1037,6 +1069,7 @@ fn supervise_once(
             drop(guard);
             announce.publish(mode, "auto", generation);
         } else {
+            guard.refused_auto = Some(attempt);
             let failure = auto_switch_failure(mode, &report.failed);
             let text = failure.text.clone();
             guard.last_auto_switch = Some(failure);
@@ -1051,6 +1084,16 @@ fn supervise_once(
     }
 
     interval
+}
+
+/// Whether the supervisor should try `attempt`, given the last switch the
+/// machine refused. Not the same switch under the same circumstances: a
+/// firmware that refused Eco on battery with no driver change will refuse
+/// it again, and every try runs the failing firmware method once more.
+/// A different mode, a different power source or a firmware profile that
+/// has appeared or gone since are all worth one more try.
+fn worth_trying(refused: Option<AutoAttempt>, attempt: AutoAttempt) -> bool {
+    refused != Some(attempt)
 }
 
 /// Why an auto-switch to `mode` did not take effect.
@@ -1432,6 +1475,43 @@ mod tests {
     use pyren_fan::FanModule;
 
     const W: u64 = 1_000_000;
+
+    /// A refused auto-switch is tried again only when something that could
+    /// change the answer has changed.
+    #[test]
+    fn a_refused_auto_switch_waits_for_something_to_change() {
+        let refused = AutoAttempt {
+            mode: PowerMode::Eco,
+            on_battery: Some(true),
+            firmware_profile: true,
+        };
+        assert!(worth_trying(None, refused), "nothing refused yet");
+        assert!(
+            !worth_trying(Some(refused), refused),
+            "same switch, same machine"
+        );
+        assert!(worth_trying(
+            Some(refused),
+            AutoAttempt {
+                on_battery: Some(false),
+                ..refused
+            }
+        ));
+        assert!(worth_trying(
+            Some(refused),
+            AutoAttempt {
+                mode: PowerMode::Balanced,
+                ..refused
+            }
+        ));
+        assert!(worth_trying(
+            Some(refused),
+            AutoAttempt {
+                firmware_profile: false,
+                ..refused
+            }
+        ));
+    }
 
     /// An apply with nothing to apply with is not a failed write, and must
     /// not be reported as one with an empty reason - the log line that
