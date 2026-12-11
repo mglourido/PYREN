@@ -271,18 +271,32 @@ fn read_conditions() -> Conditions {
 /// interrupt load on an idle machine for lights that were not animating.
 /// The module asks through the same reader when it needs an answer
 /// between polls - a power sweep, an effect starting.
+///
+/// While none runs the thread sleeps until one starts: starting an effect
+/// reads through the source, which wakes it.
 fn watch_conditions(rgb: RgbModule) {
     rgb.set_conditions_source(std::sync::Arc::new(read_conditions));
+    let watched = rgb.clone();
     let spawned = std::thread::Builder::new()
         .name("pyren-rgb-conditions".into())
         .spawn(move || loop {
-            if rgb.wants_conditions() {
-                rgb.set_conditions(read_conditions());
+            if watched.wants_conditions() {
+                watched.set_conditions(read_conditions());
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            } else {
+                // A backstop only; see above.
+                std::thread::park_timeout(std::time::Duration::from_secs(60));
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
         });
-    if let Err(e) = spawned {
-        pyren_core::log_warn!("could not start the lighting conditions watcher: {e}");
+    match spawned {
+        Ok(handle) => {
+            let waker = handle.thread().clone();
+            rgb.set_conditions_source(std::sync::Arc::new(move || {
+                waker.unpark();
+                read_conditions()
+            }));
+        }
+        Err(e) => pyren_core::log_warn!("could not start the lighting conditions watcher: {e}"),
     }
 }
 
