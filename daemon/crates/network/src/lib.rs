@@ -314,6 +314,9 @@ pub struct Inner {
     /// no per-process half does not throw them away.
     stored_rules: BTreeMap<String, Action>,
     store: ConfigStore,
+    /// The background thread, woken when it has work sooner than it
+    /// planned: a client starts looking, or `auto` is chosen.
+    background: std::sync::OnceLock<std::thread::Thread>,
     #[cfg(test)]
     before_mode_commit: Mutex<Option<BeforeModeCommit>>,
 }
@@ -351,6 +354,11 @@ impl Link {
 /// How often the background thread checks that the wanted mode is still
 /// in place, in sampler ticks.
 const KEEP_EVERY_TICKS: u32 = 5;
+
+/// How long the background thread sleeps with nothing to sample and no
+/// mode to keep. Anything that gives it work wakes it, so this is only a
+/// backstop.
+const IDLE_SLEEP: Duration = Duration::from_secs(60);
 
 /// How long a refused restore waits before the next attempt.
 const RESTORE_BACKOFF: Duration = Duration::from_secs(60);
@@ -453,6 +461,7 @@ impl NetworkModule {
                 apps,
                 stored_rules: loaded.value.rules,
                 store,
+                background: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 before_mode_commit: Mutex::new(None),
             }),
@@ -465,6 +474,12 @@ impl NetworkModule {
 
     fn wanted(&self) -> NetworkMode {
         *self.wanted.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wake_background(&self) {
+        if let Some(thread) = self.background.get() {
+            thread.unpark();
+        }
     }
 
     /// Writes `network.json`: the chosen mode and every rule.
@@ -674,6 +689,7 @@ impl NetworkModule {
             Ok(engine) => {
                 let mut engine = lock_engine(engine);
                 engine.watch(Instant::now());
+                self.wake_background();
                 json!({
                     "available": true,
                     "reason": null,
@@ -753,25 +769,42 @@ fn spawn_background(inner: Weak<Inner>) {
     let spawned = std::thread::Builder::new()
         .name("pyren-network".into())
         .spawn(move || {
-            let mut tick: u32 = 0;
+            let keep_every = apps::TICK * KEEP_EVERY_TICKS;
+            let mut last_keep: Option<Instant> = None;
             loop {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
                 let module = NetworkModule { inner };
-                if tick.is_multiple_of(KEEP_EVERY_TICKS) {
+                let _ = module.background.set(std::thread::current());
+                if last_keep.is_none_or(|at| at.elapsed() >= keep_every) {
                     module.keep_mode();
+                    last_keep = Some(Instant::now());
                 }
-                if let Ok(engine) = &module.apps {
-                    let mut engine = lock_engine(engine);
-                    let now = Instant::now();
-                    if engine.wants_tick(now) {
-                        engine.tick(now);
+                let sampling = match &module.apps {
+                    Ok(engine) => {
+                        let mut engine = lock_engine(engine);
+                        let now = Instant::now();
+                        let wants = engine.wants_tick(now);
+                        if wants {
+                            engine.tick(now);
+                        }
+                        wants
                     }
-                }
+                    Err(_) => false,
+                };
+                // Sleep for as long as there is nothing to do: a second
+                // while sampling, until the next check while `auto` is to
+                // be kept, and otherwise until woken.
+                let sleep = if sampling {
+                    apps::TICK
+                } else if module.wanted() == NetworkMode::Auto {
+                    keep_every.saturating_sub(last_keep.map_or(Duration::ZERO, |at| at.elapsed()))
+                } else {
+                    IDLE_SLEEP
+                };
                 drop(module);
-                tick = tick.wrapping_add(1);
-                std::thread::sleep(apps::TICK);
+                std::thread::park_timeout(sleep);
             }
         });
     if let Err(e) = spawned {
@@ -829,6 +862,7 @@ impl Module for NetworkModule {
                 // refused is not one to keep retrying after every restart.
                 *self.wanted.lock().unwrap_or_else(|p| p.into_inner()) = mode;
                 *self.retry_after.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                self.wake_background();
                 self.save();
                 Ok(status)
             }
