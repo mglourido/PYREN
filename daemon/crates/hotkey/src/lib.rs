@@ -65,8 +65,13 @@ const MAX_LEARN: Duration = Duration::from_secs(30);
 const DEFAULT_LEARN: Duration = Duration::from_secs(10);
 
 /// How often the watcher looks for keyboards that appeared after it
-/// started. A plugged-in keyboard is not urgent; a busy loop is a cost.
+/// started, where nothing announces them. A plugged-in keyboard is not
+/// urgent; a busy loop is a cost.
 const RESCAN_EVERY: Duration = Duration::from_secs(5);
+
+/// The same, where `/dev/input` announces new devices: only a backstop
+/// for a notice that was missed, since every look opens every keyboard.
+const RESCAN_BACKSTOP: Duration = Duration::from_secs(120);
 
 /// One key, as this module recognises it again later.
 ///
@@ -386,11 +391,21 @@ impl HotkeyModule {
             state.devices = devices.iter().map(|d| d.name.clone()).collect();
         }
 
+        let hotplug = devices::Hotplug::open();
+        let rescan_every = if hotplug.is_some() {
+            RESCAN_BACKSTOP
+        } else {
+            RESCAN_EVERY
+        };
         let mut last_scan = Instant::now();
         let mut last_fire: Option<(Instant, KeyPress)> = None;
 
         loop {
-            for press in devices::wait_for_presses(&mut devices, Duration::from_secs(1)) {
+            // Nothing to do between key presses but the next rescan.
+            let timeout = rescan_every.saturating_sub(last_scan.elapsed());
+            let (presses, plugged) =
+                devices::wait_for_presses(&mut devices, hotplug.as_ref(), timeout);
+            for press in presses {
                 // A learn window swallows the key: somebody is in the
                 // middle of rebinding, and firing the old binding while
                 // they do it would be a surprise every time.
@@ -426,7 +441,7 @@ impl HotkeyModule {
                 }
             }
 
-            if last_scan.elapsed() >= RESCAN_EVERY {
+            if plugged || last_scan.elapsed() >= rescan_every {
                 last_scan = Instant::now();
                 if let Ok(found) = self.open_devices() {
                     // Only devices that are new: the open ones carry

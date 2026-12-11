@@ -34,6 +34,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -540,17 +541,57 @@ fn open_nonblocking(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-/// Waits for any of `devices` to have something to say, then returns every
-/// key press that arrived.
-///
-/// A device that goes away is dropped from the list; the caller rescans on
-/// its own schedule, which is how a keyboard plugged in later is picked up.
-pub fn wait_for_presses(devices: &mut Vec<Device>, timeout: Duration) -> Vec<KeyPress> {
-    if devices.is_empty() {
-        std::thread::sleep(timeout);
-        return Vec::new();
+/// Word from the kernel that something appeared in `/dev/input`, so a
+/// keyboard plugged in later is found when it arrives rather than by
+/// opening every device on a timer.
+pub struct Hotplug(OwnedFd);
+
+impl Hotplug {
+    /// `None` where inotify is not available; the caller then rescans on
+    /// a timer as before.
+    pub fn open() -> Option<Self> {
+        // SAFETY: no pointers; the fd is owned from here on.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: inotify_init1 returned a fresh fd nobody else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // A node is created, then given its permissions by udev: both are
+        // worth a look, since the first may still be unreadable.
+        let mask = libc::IN_CREATE | libc::IN_ATTRIB | libc::IN_MOVED_TO;
+        // SAFETY: the path is a NUL-terminated literal.
+        let watch =
+            unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c"/dev/input".as_ptr(), mask) };
+        (watch >= 0).then_some(Self(fd))
     }
 
+    /// Reads every pending notice; true if there was any.
+    fn drain(&self) -> bool {
+        let mut buffer = [0u8; 4096];
+        let mut any = false;
+        // SAFETY: the buffer is valid for its length; the fd is
+        // non-blocking, so this ends at EAGAIN.
+        while unsafe { libc::read(self.0.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) }
+            > 0
+        {
+            any = true;
+        }
+        any
+    }
+}
+
+/// Waits for any of `devices` to have something to say, then returns every
+/// key press that arrived, and whether `hotplug` reported a new device.
+///
+/// A device that goes away is dropped from the list; the caller rescans
+/// when told something appeared, or on its own schedule without `hotplug`,
+/// which is how a keyboard plugged in later is picked up.
+pub fn wait_for_presses(
+    devices: &mut Vec<Device>,
+    hotplug: Option<&Hotplug>,
+    timeout: Duration,
+) -> (Vec<KeyPress>, bool) {
     let mut fds: Vec<libc::pollfd> = devices
         .iter()
         .map(|d| libc::pollfd {
@@ -559,14 +600,33 @@ pub fn wait_for_presses(devices: &mut Vec<Device>, timeout: Duration) -> Vec<Key
             revents: 0,
         })
         .collect();
+    if let Some(hotplug) = hotplug {
+        fds.push(libc::pollfd {
+            fd: hotplug.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    if fds.is_empty() {
+        std::thread::sleep(timeout);
+        return (Vec::new(), false);
+    }
 
     let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
     // SAFETY: fds is a valid slice for the length passed, and poll writes
     // only into revents.
     let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
     if ready <= 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+
+    let plugged = match hotplug {
+        Some(hotplug) if fds.pop().is_some_and(|fd| fd.revents != 0) => {
+            hotplug.drain();
+            true
+        }
+        _ => false,
+    };
 
     let mut presses = Vec::new();
     let mut gone = Vec::new();
@@ -588,7 +648,7 @@ pub fn wait_for_presses(devices: &mut Vec<Device>, timeout: Duration) -> Vec<Key
     for index in gone.into_iter().rev() {
         devices.remove(index);
     }
-    presses
+    (presses, plugged)
 }
 
 #[cfg(test)]
