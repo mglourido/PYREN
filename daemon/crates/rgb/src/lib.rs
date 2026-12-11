@@ -194,6 +194,16 @@ pub struct Conditions {
     pub lid_closed: bool,
 }
 
+/// How the daemon reads [`Conditions`] when this module asks for them.
+///
+/// Both reads are ACPI methods the embedded controller answers - `_PSR`
+/// for the adapter, `_LID` for the lid - and each wakes it for a couple of
+/// interrupts. Read every two seconds whether anything was animating, they
+/// kept the EC awake for nothing; so the daemon polls only while an effect
+/// runs ([`RgbModule::wants_conditions`]) and otherwise this module asks
+/// through here at the moments the answer is used.
+pub type ConditionsSource = Arc<dyn Fn() -> Conditions + Send + Sync>;
+
 struct State {
     config: RgbConfig,
     conditions: Conditions,
@@ -243,6 +253,9 @@ pub struct RgbModule {
     /// Taken first, before `animator` and `state`. The effect thread never
     /// takes it, so stopping the animation while holding it cannot hang.
     hw: Arc<Mutex<()>>,
+    /// Set once by the daemon; `None` in tests, where conditions are only
+    /// what [`RgbModule::set_conditions`] was told.
+    conditions_source: Arc<Mutex<Option<ConditionsSource>>>,
 }
 
 /// The guard [`RgbModule::hw`] hands out; the `*_locked` methods take one
@@ -328,6 +341,7 @@ impl RgbModule {
             })),
             animator: Arc::new(Mutex::new(Animator::new())),
             hw: Arc::new(Mutex::new(())),
+            conditions_source: Arc::new(Mutex::new(None)),
         };
 
         if restoring {
@@ -550,6 +564,9 @@ impl RgbModule {
             lock(&state).last_error = Some(e.to_msg());
         });
         drop(animator);
+        // The poll was idle while nothing animated, so what the throttle
+        // holds may be from long ago.
+        self.refresh_conditions();
 
         let mut state = lock(&self.state);
         state.owned = true;
@@ -735,6 +752,35 @@ impl RgbModule {
     /// two seconds. Also where the backlight switch is polled, which is
     /// this module's own hardware; see [`Self::poll_backlight`]. Only a
     /// change does anything.
+    /// Where fresh conditions come from when this module needs them
+    /// outside the daemon's poll. See [`ConditionsSource`].
+    pub fn set_conditions_source(&self, source: ConditionsSource) {
+        *self
+            .conditions_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(source);
+    }
+
+    /// Whether the conditions are worth polling: only a running effect
+    /// changes with them. Everything else that reads them - a power sweep,
+    /// an effect starting - asks for fresh ones itself.
+    pub fn wants_conditions(&self) -> bool {
+        lock_animator(&self.animator).is_running()
+    }
+
+    /// Reads the conditions through the source, if there is one, and
+    /// takes them as [`Self::set_conditions`] would.
+    pub fn refresh_conditions(&self) {
+        let source = self
+            .conditions_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(source) = source {
+            self.set_conditions(source());
+        }
+    }
+
     pub fn set_conditions(&self, conditions: Conditions) {
         let backlight_off = self.poll_backlight(conditions);
         let mut state = lock(&self.state);
@@ -831,6 +877,9 @@ impl RgbModule {
     /// one go. The lights going out is the point of a power-off - it is
     /// the fade that nobody is there to see.
     fn sweep_rate(&self) -> Option<u8> {
+        // Nothing polls them while no effect runs, and a sweep is exactly
+        // the moment the lid or the charger has just changed.
+        self.refresh_conditions();
         let state = lock(&self.state);
         let (fps, battery_fps) = (state.config.fps, state.config.battery_fps);
         let conditions = state.conditions;
@@ -1815,6 +1864,34 @@ mod tests {
             lid_closed: true,
         };
         assert_eq!(effective_fps(&copy, None), 0);
+    }
+
+    /// Nothing polls the charger and the lid while no effect runs, so a
+    /// sweep has to ask for them itself - and with no effect running the
+    /// daemon must be told there is nothing worth polling for.
+    #[test]
+    fn an_idle_module_asks_for_conditions_only_when_it_sweeps() {
+        let _acpi = crate::testenv::real();
+        let module = module();
+        assert!(!module.wants_conditions(), "no effect, nothing to poll for");
+
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        module.set_conditions_source(Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Conditions {
+                on_battery: false,
+                lid_closed: true,
+            }
+        }));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        assert_eq!(
+            module.sweep_rate(),
+            None,
+            "the lid the source reports, not the default open one"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A sweep is the most expensive second the lights have, and it lands

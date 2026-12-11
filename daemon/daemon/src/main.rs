@@ -252,22 +252,33 @@ fn lid_closed() -> bool {
     })
 }
 
+/// What the charger and the lid are doing, for the lighting module.
+fn read_conditions() -> Conditions {
+    Conditions {
+        on_battery: PowerSupplyState::read().on_battery.unwrap_or(false),
+        lid_closed: lid_closed(),
+    }
+}
+
 /// Tells the lighting module about the charger and the lid, every two
-/// seconds. Here rather than in either crate: the charger is the power
-/// module's to read and the lights are the rgb module's to throttle, and
-/// a module never calls another one directly.
+/// seconds while an effect is running. Here rather than in either crate:
+/// the charger is the power module's to read and the lights are the rgb
+/// module's to throttle, and a module never calls another one directly.
 ///
-/// A poll, not an event: both are one small sysfs read, the rgb side does
-/// nothing unless one of them changed, and a lid shut for two seconds
-/// before an effect pauses costs nobody anything.
+/// Only while an effect runs, because neither read is free: the adapter's
+/// `online` and the lid's `state` are ACPI methods the embedded controller
+/// answers, about two GPEs each. Polled unconditionally they were a steady
+/// interrupt load on an idle machine for lights that were not animating.
+/// The module asks through the same reader when it needs an answer
+/// between polls - a power sweep, an effect starting.
 fn watch_conditions(rgb: RgbModule) {
+    rgb.set_conditions_source(std::sync::Arc::new(read_conditions));
     let spawned = std::thread::Builder::new()
         .name("pyren-rgb-conditions".into())
         .spawn(move || loop {
-            rgb.set_conditions(Conditions {
-                on_battery: PowerSupplyState::read().on_battery.unwrap_or(false),
-                lid_closed: lid_closed(),
-            });
+            if rgb.wants_conditions() {
+                rgb.set_conditions(read_conditions());
+            }
             std::thread::sleep(std::time::Duration::from_secs(2));
         });
     if let Err(e) = spawned {
