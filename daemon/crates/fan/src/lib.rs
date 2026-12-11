@@ -2342,9 +2342,23 @@ impl FanModule {
         let paths = self.paths();
         let cpu_temp_c = paths.cpu_temp.as_deref().and_then(read_millideg_c);
         let gpu_temp_c = paths.gpu_temp.as_deref().and_then(read_millideg_c);
-        let rpm_reading = fan_rpm_reading(&paths);
-        let rpm = rpm_reading.unwrap_or(0);
         let heat = self.heat_thresholds(now_secs);
+        let wants_tach = {
+            let state = lock(&self.state);
+            let mode = pending.map_or(state.mode, |request| request.mode);
+            tach_needed(
+                mode,
+                &state,
+                safety::hottest_c(cpu_temp_c, gpu_temp_c),
+                heat,
+            )
+        };
+        let rpm_reading = if wants_tach {
+            fan_rpm_reading(&paths)
+        } else {
+            None
+        };
+        let rpm = rpm_reading.unwrap_or(0);
 
         let mut state = lock(&self.state);
         let before = pending.map(|request| {
@@ -3419,6 +3433,36 @@ fn curve_problem(problem: curve::CurveProblem) -> Msg {
     }
 }
 
+/// How far under the checker's "hot" the tachometers are read again in
+/// auto, so the reading that becomes its baseline is a current one.
+const TACH_WAKE_MARGIN_C: f64 = 10.0;
+
+/// Whether a control pass needs the tachometers.
+///
+/// On hp-wmi each `fan*_input` read is a WMI call the embedded controller
+/// answers with about eight interrupts. Read both, every two seconds, for
+/// as long as the daemon runs, they were most of an idle laptop's GPE load
+/// (board 8D2F: ~16 of ~31 a second) - in auto, where the firmware drives
+/// the fans and nothing in the pass looked at the answer.
+///
+/// So in auto they are read only while a guard could use them: the
+/// checker mid-episode or close to its threshold, a safety hold or the
+/// critical latch in force, or no temperature at all to judge by. Every
+/// other mode reads them as before - stall, zero-rpm and sensor-watch
+/// detection all depend on them. `getStatus` reads its own.
+fn tach_needed(
+    mode: FanMode,
+    state: &State,
+    hottest: Option<f64>,
+    heat: safety::HeatThresholds,
+) -> bool {
+    mode != FanMode::Auto
+        || !state.checker.is_idle()
+        || state.safety_hold.is_some()
+        || state.critical.is_active()
+        || hottest.is_none_or(|t| t >= heat.hot_c - TACH_WAKE_MARGIN_C)
+}
+
 /// The faster fan's speed, or `None` when neither tachometer could be read
 /// - which a guard must never take for a fan standing still.
 fn fan_rpm_reading(paths: &FanPaths) -> Option<i64> {
@@ -3760,6 +3804,49 @@ pub(crate) mod testenv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tachometers cost the embedded controller a burst of interrupts
+    /// per read; in auto they are only read where a guard could use them.
+    #[test]
+    fn auto_reads_the_tachometers_only_where_a_guard_could_use_them() {
+        let heat = safety::HeatThresholds::default();
+        let cool = Some(heat.hot_c - TACH_WAKE_MARGIN_C - 1.0);
+        let near = Some(heat.hot_c - TACH_WAKE_MARGIN_C);
+
+        let mut state = State::new(FanConfig::default(), FanMode::Auto, false);
+        assert!(
+            !tach_needed(FanMode::Auto, &state, cool, heat),
+            "idle auto, cool"
+        );
+        assert!(
+            tach_needed(FanMode::Auto, &state, near, heat),
+            "approaching hot"
+        );
+        assert!(
+            tach_needed(FanMode::Auto, &state, None, heat),
+            "no temperature to judge by"
+        );
+
+        for mode in [FanMode::Curve, FanMode::Manual, FanMode::Max] {
+            assert!(
+                tach_needed(mode, &state, cool, heat),
+                "{mode:?} always reads them"
+            );
+        }
+
+        state.safety_hold = Some((FanMode::Max, 0));
+        assert!(
+            tach_needed(FanMode::Auto, &state, cool, heat),
+            "a safety hold in force"
+        );
+        state.safety_hold = None;
+
+        state.checker.trip(0, None, heat.cool_c);
+        assert!(
+            tach_needed(FanMode::Auto, &state, cool, heat),
+            "an episode in progress"
+        );
+    }
 
     /// A module with no hardware behind it, which is what CI has, and a
     /// config store in a temp directory - `inspector()` would reach for

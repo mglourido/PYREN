@@ -276,6 +276,12 @@ pub struct ThermalChecker {
 }
 
 impl ThermalChecker {
+    /// No episode in progress: nothing is being watched for an answer,
+    /// and nothing is held.
+    pub fn is_idle(&self) -> bool {
+        self.episode.is_none()
+    }
+
     /// What the fans have to be while this holds them; `None` when it does
     /// not.
     pub fn command(&self) -> Option<FanMode> {
