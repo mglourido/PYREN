@@ -1011,7 +1011,8 @@
       "outOfRange": "not a mode chosen automatically on this power source"
     },
     "autoSwitch": {
-      "failed": "{mode} failed: {failed}"
+      "failed": "{mode} failed: {failed}",
+      "unavailable": "{mode}: nothing on this machine switches power modes (no firmware profile, and changing the OS profile is off)"
     },
     "external": {
       "followed": "another program set the firmware profile to {profile}; Pyren followed it"

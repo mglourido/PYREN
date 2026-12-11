@@ -243,6 +243,10 @@ struct State {
     /// the way for `manual_override_secs` after that.
     manual_override_at: Option<Instant>,
     last_auto_switch: Option<Msg>,
+    /// The last auto-switch failure written to the log, so a supervisor
+    /// that keeps deciding the same thing logs it once rather than every
+    /// tick. Cleared by a switch that takes effect.
+    last_auto_failure: Option<String>,
     /// Set when the last write to disk failed, so the UI can say the
     /// setting will not survive a restart instead of quietly losing it.
     last_save_error: Option<String>,
@@ -382,6 +386,7 @@ impl PowerModule {
             switcher: AutoSwitcher::default(),
             manual_override_at: None,
             last_auto_switch: None,
+            last_auto_failure: None,
             last_save_error: None,
             expected,
             expected_at: Instant::now(),
@@ -1017,6 +1022,7 @@ fn supervise_once(
             let generation = guard.mode_generation;
             log_info!("power auto-switch -> {mode:?} ({})", decision.reason);
             guard.last_auto_switch = Some(decision.reason);
+            guard.last_auto_failure = None;
             // Only worth a disk write when the mode is meant to survive
             // a reboot; otherwise the supervisor would rewrite the file
             // every time conditions change.
@@ -1031,19 +1037,43 @@ fn supervise_once(
             drop(guard);
             announce.publish(mode, "auto", generation);
         } else {
-            guard.last_auto_switch = Some(msg!(
-                "power.autoSwitch.failed",
-                { "mode" => format!("{mode:?}"), "failed" => report.failed.join("; ") },
-                "{mode} failed: {failed}"
-            ));
-            log_warn!(
-                "power auto-switch to {mode:?} failed: {}",
-                report.failed.join("; ")
-            );
+            let failure = auto_switch_failure(mode, &report.failed);
+            let text = failure.text.clone();
+            guard.last_auto_switch = Some(failure);
+            // The supervisor decides the same thing every tick while the
+            // conditions hold, so the same failure would be logged every
+            // tick for as long as they do.
+            if guard.last_auto_failure.as_deref() != Some(text.as_str()) {
+                log_warn!("power auto-switch: {text}");
+                guard.last_auto_failure = Some(text);
+            }
         }
     }
 
     interval
+}
+
+/// Why an auto-switch to `mode` did not take effect.
+///
+/// An apply that neither applied nor failed anything had nothing to apply
+/// with: no firmware profile, and the OS profile left alone by the user's
+/// choice. That is not a failure of any write, and it used to be reported
+/// as one with an empty reason ("power auto-switch to Eco failed: ").
+fn auto_switch_failure(mode: PowerMode, failed: &[String]) -> Msg {
+    if failed.is_empty() {
+        msg!(
+            "power.autoSwitch.unavailable",
+            { "mode" => format!("{mode:?}") },
+            "{mode}: nothing on this machine switches power modes (no firmware profile, \
+             and changing the OS profile is off)"
+        )
+    } else {
+        msg!(
+            "power.autoSwitch.failed",
+            { "mode" => format!("{mode:?}"), "failed" => failed.join("; ") },
+            "{mode} failed: {failed}"
+        )
+    }
 }
 
 /// The watcher loop: [`watch_once`] every [`watch::INTERVAL`], for as long
@@ -1402,6 +1432,25 @@ mod tests {
     use pyren_fan::FanModule;
 
     const W: u64 = 1_000_000;
+
+    /// An apply with nothing to apply with is not a failed write, and must
+    /// not be reported as one with an empty reason - the log line that
+    /// said "auto-switch to Eco failed: " every tick on a machine whose
+    /// firmware profile had not registered.
+    #[test]
+    fn an_auto_switch_with_nothing_to_apply_says_so() {
+        let msg = auto_switch_failure(PowerMode::Eco, &[]);
+        assert_eq!(msg.key, "power.autoSwitch.unavailable");
+        assert!(
+            msg.text.starts_with("Eco: nothing on this machine"),
+            "{}",
+            msg.text
+        );
+
+        let msg = auto_switch_failure(PowerMode::Eco, &["tlp: refused".to_string()]);
+        assert_eq!(msg.key, "power.autoSwitch.failed");
+        assert_eq!(msg.text, "Eco failed: tlp: refused");
+    }
 
     /// `as_str` is what seeds a fan curve's profile key at startup and
     /// serde is what the `power.mode` event carries. If they ever disagree,

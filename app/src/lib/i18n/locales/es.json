@@ -1011,7 +1011,8 @@
       "outOfRange": "no es un modo que se elija automáticamente con esta fuente de energía"
     },
     "autoSwitch": {
-      "failed": "{mode} falló: {failed}"
+      "failed": "{mode} falló: {failed}",
+      "unavailable": "{mode}: nada en este equipo cambia el modo de energía (no hay perfil de firmware y el cambio del perfil del sistema está desactivado)"
     },
     "external": {
       "followed": "otro programa ha puesto el perfil del firmware en {profile}; Pyren lo ha seguido"
