@@ -164,6 +164,46 @@ static inline u8 pwm_to_rpm(u8 pwm, u8 max_rpm)
 }
 ";
 
+/// The OMEN branch of `thermal_profile_setup` as upstream ships it: the
+/// initial write that re-syncs the firmware with its own profile is fatal.
+///
+/// On board 8D2F (BIOS F.13, on battery) the firmware answers that write
+/// with `HPWMI_RET_INVALID_PARAMETERS`, the setup returns `-EINVAL`, and the
+/// probe ignores the error - so the machine has no
+/// `/sys/firmware/acpi/platform_profile` at all for the rest of the boot,
+/// even once the charger is plugged in, and nothing in the log says why.
+/// Traced with `ftrace` on 2026-12-11: `platform_profile_omen_set_ec` →
+/// `hp_wmi_perform_query` ret `0x5` → `-22`.
+const OMEN_PROFILE_SYNC_ORIGINAL: &str = "\t\t/*
+\t\t * call thermal profile write command to ensure that the
+\t\t * firmware correctly sets the OEM variables
+\t\t */
+\t\terr = platform_profile_omen_set_ec(active_platform_profile);
+\t\tif (err < 0)
+\t\t\treturn err;
+
+\t\tops = &platform_profile_omen_ops;
+";
+
+/// The same write, no longer fatal. The profile it would have re-applied
+/// is the one the EC already reports, so a refusal costs nothing but the
+/// re-sync; the handler is registered and later writes get their own
+/// answer from the firmware.
+const OMEN_PROFILE_SYNC_TOLERANT: &str = "\t\t/*
+\t\t * call thermal profile write command to ensure that the
+\t\t * firmware correctly sets the OEM variables
+\t\t *
+\t\t * Pyren: not fatal. Some firmware refuses this write (on battery,
+\t\t * HPWMI_RET_INVALID_PARAMETERS), and failing here left the machine
+\t\t * without a platform profile for the whole boot.
+\t\t */
+\t\terr = platform_profile_omen_set_ec(active_platform_profile);
+\t\tif (err < 0)
+\t\t\tpr_warn(\"initial thermal profile write refused (%d); registering anyway\\n\", err);
+
+\t\tops = &platform_profile_omen_ops;
+";
+
 #[derive(Debug, thiserror::Error)]
 pub enum PatchError {
     #[error("io error on {path}: {source}")]
@@ -444,6 +484,25 @@ pub fn round_rpm_conversions(source: &str) -> Result<(String, Option<String>), P
     ))
 }
 
+/// Makes the OMEN profile setup survive a refused initial write. See
+/// [`OMEN_PROFILE_SYNC_ORIGINAL`].
+pub fn tolerate_refused_profile_sync(source: &str) -> Result<(String, Option<String>), PatchError> {
+    if source.contains(OMEN_PROFILE_SYNC_TOLERANT) {
+        return Ok((source.to_string(), None));
+    }
+    if source.matches(OMEN_PROFILE_SYNC_ORIGINAL).count() != 1 {
+        return Err(PatchError::AnchorMissing(
+            "the OMEN initial thermal profile write in thermal_profile_setup".to_string(),
+        ));
+    }
+    Ok((
+        source.replacen(OMEN_PROFILE_SYNC_ORIGINAL, OMEN_PROFILE_SYNC_TOLERANT, 1),
+        Some(
+            "a refused initial OMEN profile write no longer drops the platform profile".to_string(),
+        ),
+    ))
+}
+
 /// Rewrites the value of `#define <name> <value>`, keeping the rest of the
 /// line. Returns `None` when the define isn't present.
 fn replace_define_value(source: &str, define: &str, value: u32) -> Option<String> {
@@ -630,6 +689,10 @@ pub fn patch_driver_tree(
     applied.extend(change);
 
     let (patched, change) = add_min_rpm_params(&source)?;
+    source = patched;
+    applied.extend(change);
+
+    let (patched, change) = tolerate_refused_profile_sync(&source)?;
     source = patched;
     applied.extend(change);
 
@@ -1010,6 +1073,35 @@ mod upstream_source_tests {
 
         let (twice, change) = round_rpm_conversions(&patched).unwrap();
         assert_eq!(twice, patched, "rounding twice changes nothing");
+        assert!(change.is_none());
+    }
+
+    /// Replaced whole, like the conversions: the anchor is upstream's exact
+    /// text, and it must name exactly one place (the power-source handler
+    /// makes the same call and must keep failing loudly).
+    #[test]
+    fn the_omen_profile_sync_is_made_non_fatal_in_the_real_driver() {
+        let Some(source) = real_source() else {
+            eprintln!("skipped: driver sources not found");
+            return;
+        };
+
+        let (patched, change) =
+            tolerate_refused_profile_sync(&source).expect("profile sync anchor missing");
+        assert!(change.is_some());
+        assert!(patched.contains("registering anyway"));
+        assert_eq!(
+            patched
+                .matches("platform_profile_omen_set_ec(active_platform_profile)")
+                .count(),
+            source
+                .matches("platform_profile_omen_set_ec(active_platform_profile)")
+                .count(),
+            "only the setup's handling changes, not the calls"
+        );
+
+        let (twice, change) = tolerate_refused_profile_sync(&patched).unwrap();
+        assert_eq!(twice, patched, "patching twice changes nothing");
         assert!(change.is_none());
     }
 
