@@ -62,12 +62,19 @@ pub mod profiles;
 pub use directory::{ActiveUser, Directory, Unknown};
 use profiles::Profiles;
 
-/// How often the active user is asked after. One `loginctl` each time.
+/// How often a daemon that is standing down asks whether it still has to.
+/// Two `loginctl` each time.
 const POLL: Duration = Duration::from_secs(3);
 
-/// How often the seat's hint is read between polls - a small sysfs file,
-/// so a switch between two people's sessions is acted on in a fraction of
-/// a second rather than up to a whole poll later.
+/// How often a running daemon asks who is active when nothing has said
+/// the seat changed. Two `loginctl` and a group lookup each time, so not
+/// every few seconds: a change of user moves the seat's hint, which wakes
+/// the watcher at once, and this only catches what the hint cannot show -
+/// somebody added to or removed from the group.
+const RECHECK: Duration = Duration::from_secs(30);
+
+/// The least time between two reads of the seat's hint, and the gap
+/// between the looks that follow a change in it.
 const GLANCE: Duration = Duration::from_millis(250);
 
 /// How many glances after the hint moved are followed by a look. logind
@@ -172,6 +179,7 @@ pub struct UsersModule {
     events: Arc<OnceLock<Arc<EventBus>>>,
     flush: Arc<OnceLock<Flush>>,
     poll: Duration,
+    recheck: Duration,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -201,6 +209,7 @@ impl UsersModule {
             events: Arc::new(OnceLock::new()),
             flush: Arc::new(OnceLock::new()),
             poll: POLL,
+            recheck: RECHECK,
         }
     }
 
@@ -328,14 +337,23 @@ impl UsersModule {
             std::thread::sleep(glance);
             return;
         }
-        let due = Instant::now() + self.poll;
-        while Instant::now() < due {
-            std::thread::sleep(glance);
+        let due = Instant::now() + self.recheck;
+        loop {
+            let glanced = Instant::now();
+            let Some(left) = due.checked_duration_since(glanced) else {
+                return;
+            };
+            self.directory.wait_for_hint(left);
             let now = self.directory.seat_hint();
             if now != *hint {
                 *hint = now;
                 *eager = EAGER_LOOKS;
                 return;
+            }
+            // Woken for nothing: never read faster than glancing would,
+            // whatever woke it.
+            if let Some(rest) = glance.checked_sub(glanced.elapsed()) {
+                std::thread::sleep(rest);
             }
         }
     }
@@ -683,6 +701,7 @@ mod tests {
     fn module(store: &ConfigStore, machine: &Arc<Machine>) -> UsersModule {
         let mut module = UsersModule::with_parts(store.clone(), machine.clone());
         module.poll = Duration::from_millis(5);
+        module.recheck = Duration::from_millis(5);
         module
     }
 

@@ -15,6 +15,11 @@
 //! neither.
 
 use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use pyren_core::process;
 
@@ -46,16 +51,26 @@ pub trait Directory: Send + Sync {
     fn seat_hint(&self) -> Option<String> {
         None
     }
+    /// Blocks for up to `timeout`, or less once [`Directory::seat_hint`]
+    /// may have changed. Returning early for nothing is allowed; the
+    /// caller reads the hint again either way.
+    fn wait_for_hint(&self, timeout: Duration) {
+        std::thread::sleep(timeout);
+    }
 }
 
 /// The real machine: `loginctl` and the account database.
 pub struct System {
     group: String,
+    /// Opened on the first wait. `None` inside when neither thing it
+    /// listens to exists here, and waiting falls back to glancing.
+    watcher: OnceLock<Option<Mutex<SeatWatcher>>>,
 }
 
 impl System {
     pub fn new() -> Self {
         Self {
+            watcher: OnceLock::new(),
             group: pyren_core::socket_group(),
         }
     }
@@ -106,7 +121,122 @@ impl Directory for System {
         // The foreground virtual terminal. Switching between two people's
         // sessions is a switch between two of these, and the kernel
         // publishes it for anyone to read.
-        std::fs::read_to_string("/sys/class/tty/tty0/active").ok()
+        let vt = std::fs::read_to_string(ACTIVE_VT).ok();
+        // And logind's own record of the seat, compared whole and never
+        // parsed (it says not to): a switch logind makes without a VT
+        // change - a second session on the same VT, a log-out - rewrites
+        // it, so this is the one sign of those that costs no `loginctl`.
+        let seat = std::fs::read_to_string(SEAT_RECORD).ok();
+        match (vt, seat) {
+            (None, None) => None,
+            (vt, seat) => Some(format!(
+                "{}\n{}",
+                vt.unwrap_or_default(),
+                seat.unwrap_or_default()
+            )),
+        }
+    }
+
+    fn wait_for_hint(&self, timeout: Duration) {
+        let watcher = self
+            .watcher
+            .get_or_init(|| SeatWatcher::open().map(Mutex::new));
+        match watcher {
+            Some(watcher) => watcher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .wait(timeout),
+            // Nothing to be woken by: look again soon instead.
+            None => std::thread::sleep(timeout.min(GLANCE_WITHOUT_EVENTS)),
+        }
+    }
+}
+
+const ACTIVE_VT: &str = "/sys/class/tty/tty0/active";
+const SEATS_DIR: &str = "/run/systemd/seats";
+const SEAT_RECORD: &str = "/run/systemd/seats/seat0";
+
+/// How often the hint is read where nothing can announce a change.
+const GLANCE_WITHOUT_EVENTS: Duration = Duration::from_millis(250);
+
+/// Sleeps until the seat may have changed hands, instead of reading the
+/// hint four times a second to find out.
+///
+/// Two sources, either of which may be missing: the kernel signals a VT
+/// switch on `tty0/active` (`POLLPRI`, the way logind itself learns of
+/// one), and logind replaces its seat record when the active session
+/// changes, which inotify reports. Each wake costs nothing in between.
+struct SeatWatcher {
+    vt: Option<File>,
+    inotify: Option<OwnedFd>,
+}
+
+impl SeatWatcher {
+    fn open() -> Option<Self> {
+        let vt = File::open(ACTIVE_VT).ok();
+        if let Some(vt) = &vt {
+            // A sysfs attribute signals only after it has been read once.
+            let _ = vt.read_at(&mut [0u8; 64], 0);
+        }
+        let inotify = Self::watch_seats();
+        (vt.is_some() || inotify.is_some()).then_some(Self { vt, inotify })
+    }
+
+    fn watch_seats() -> Option<OwnedFd> {
+        // SAFETY: no pointers; the fd is owned from here on.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: inotify_init1 returned a fresh fd nobody else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let dir = CString::new(SEATS_DIR).ok()?;
+        let mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_CREATE | libc::IN_DELETE;
+        // SAFETY: `dir` is a valid C string for the length of the call.
+        let watch = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), dir.as_ptr(), mask) };
+        (watch >= 0).then_some(fd)
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        let mut fds = Vec::with_capacity(2);
+        if let Some(vt) = &self.vt {
+            fds.push(libc::pollfd {
+                fd: vt.as_raw_fd(),
+                events: libc::POLLPRI | libc::POLLERR,
+                revents: 0,
+            });
+        }
+        if let Some(inotify) = &self.inotify {
+            fds.push(libc::pollfd {
+                fd: inotify.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: fds is a valid slice for the length passed, and poll
+        // writes only into revents.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        if ready <= 0 {
+            return;
+        }
+        // Re-arm and drain, or the next poll returns at once.
+        if let Some(vt) = &self.vt {
+            let _ = vt.read_at(&mut [0u8; 64], 0);
+        }
+        if let Some(inotify) = &self.inotify {
+            let mut buffer = [0u8; 4096];
+            // SAFETY: the buffer is valid for its length; the fd is
+            // non-blocking, so this ends at EAGAIN.
+            while unsafe {
+                libc::read(
+                    inotify.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            } > 0
+            {}
+        }
     }
 }
 
@@ -305,6 +435,21 @@ fn in_group(uid: u32, group: &str) -> Result<bool, Unknown> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two waits in a row on a seat nobody touches: each has to sleep,
+    /// not return at once - a watcher left signalling would be a busy
+    /// loop where there used to be four reads a second.
+    #[test]
+    fn a_quiet_seat_lets_the_watcher_sleep() {
+        let Some(mut watcher) = SeatWatcher::open() else {
+            return; // Neither source on this machine: nothing to check.
+        };
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            watcher.wait(Duration::from_millis(150));
+            assert!(started.elapsed() >= Duration::from_millis(140));
+        }
+    }
 
     #[test]
     fn a_user_session_names_its_person() {
