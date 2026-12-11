@@ -98,6 +98,13 @@ const MAX_HOLD_SECS: u64 = 300;
 /// countdown a UI shows is honest, coarse enough to be free.
 const WATCHDOG_TICK: Duration = Duration::from_millis(500);
 
+/// How long the watchdog sleeps while nothing is armed. Arming wakes it
+/// at once (see `State::watchdog`), so this is only a backstop: without
+/// it an idle daemon would wake twice a second for a timer that is not
+/// running, which on most machines - no overclock ever applied - is
+/// always.
+const WATCHDOG_IDLE: Duration = Duration::from_secs(30);
+
 /// Let each step settle before it is read back. A driver takes the write
 /// asynchronously, and reading immediately reports the previous value.
 const STEP_SETTLE: Duration = Duration::from_millis(150);
@@ -194,6 +201,9 @@ struct State {
     /// explanation of after the fact.
     last_note: Option<Msg>,
     last_save_error: Option<String>,
+    /// The watchdog's thread, to wake it when a change is armed. `None`
+    /// until it is started, and for good if it could not be.
+    watchdog: Option<std::thread::Thread>,
 }
 
 #[derive(Clone)]
@@ -267,6 +277,7 @@ impl OverclockModule {
                     )
                 }),
                 last_save_error: None,
+                watchdog: None,
             })),
         };
 
@@ -336,50 +347,67 @@ impl OverclockModule {
         let state = Arc::clone(&self.state);
         let probe = Arc::clone(&self.probe);
         let store = self.store.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(WATCHDOG_TICK);
+        let watched = Arc::clone(&self.state);
+        let spawned = std::thread::Builder::new()
+            .name("pyren-oc-watchdog".into())
+            .spawn(move || loop {
+                // Nothing armed: sleep until something is. A spurious or
+                // backstop wake just looks again.
+                if lock(&state).pending.is_none() {
+                    std::thread::park_timeout(WATCHDOG_IDLE);
+                    continue;
+                }
+                std::thread::sleep(WATCHDOG_TICK);
 
-            let due = {
-                let guard = lock(&state);
-                // Asked only while something is actually armed, and while
-                // the lock is held, because the watch belongs to the same
-                // `pending` it is watching for. The poll itself returns in
-                // about a millisecond - see `nvml::POLL_TIMEOUT_MS`.
-                let fault = guard.pending.is_some()
-                    && guard
-                        .fault_watch
-                        .as_ref()
-                        .is_some_and(nvml::EventWatch::poll);
-                let now = Instant::now();
-                let retry_ready = guard.next_revert_retry.is_none_or(|at| now >= at);
-                retry_ready
-                    .then(|| watchdog_tick(guard.pending.as_ref(), fault, now))
-                    .flatten()
-                    .map(|reason| {
-                        (
-                            guard.pending.clone().expect("a reason implies a pending"),
-                            reason,
-                        )
-                    })
-            };
-            let Some((pending, reason)) = due else {
-                continue;
-            };
+                let due = {
+                    let guard = lock(&state);
+                    // Asked only while something is actually armed, and while
+                    // the lock is held, because the watch belongs to the same
+                    // `pending` it is watching for. The poll itself returns in
+                    // about a millisecond - see `nvml::POLL_TIMEOUT_MS`.
+                    let fault = guard.pending.is_some()
+                        && guard
+                            .fault_watch
+                            .as_ref()
+                            .is_some_and(nvml::EventWatch::poll);
+                    let now = Instant::now();
+                    let retry_ready = guard.next_revert_retry.is_none_or(|at| now >= at);
+                    retry_ready
+                        .then(|| watchdog_tick(guard.pending.as_ref(), fault, now))
+                        .flatten()
+                        .map(|reason| {
+                            (
+                                guard.pending.clone().expect("a reason implies a pending"),
+                                reason,
+                            )
+                        })
+                };
+                let Some((pending, reason)) = due else {
+                    continue;
+                };
 
-            let gpu = pending.gpu.clone();
-            match revert(&state, &probe, &store, pending, reason) {
-                Ok(()) => match reason {
-                    RevertReason::FaultReported => {
-                        log_error!("the driver reported a fault on {gpu}; reverted the overclock")
-                    }
-                    _ => log_warn!("overclock on {gpu} was never confirmed; reverted"),
-                },
-                // The one failure with nothing left to try. Say it loudly:
-                // the card is running something nobody confirmed and this
-                // daemon could not take it back.
-                Err(e) => log_error!("could NOT undo the overclock on {gpu}: {e}"),
-            }
-        });
+                let gpu = pending.gpu.clone();
+                match revert(&state, &probe, &store, pending, reason) {
+                    Ok(()) => match reason {
+                        RevertReason::FaultReported => {
+                            log_error!(
+                                "the driver reported a fault on {gpu}; reverted the overclock"
+                            )
+                        }
+                        _ => log_warn!("overclock on {gpu} was never confirmed; reverted"),
+                    },
+                    // The one failure with nothing left to try. Say it loudly:
+                    // the card is running something nobody confirmed and this
+                    // daemon could not take it back.
+                    Err(e) => log_error!("could NOT undo the overclock on {gpu}: {e}"),
+                }
+            });
+        match spawned {
+            Ok(handle) => lock(&watched).watchdog = Some(handle.thread().clone()),
+            // Nothing would ever undo an unconfirmed change, so say so
+            // where it will be seen.
+            Err(e) => log_error!("could not start the overclock watchdog: {e}"),
+        }
     }
 
     // --- the state, as it goes over the socket --------------------------
@@ -579,6 +607,9 @@ impl OverclockModule {
                     });
                     state.next_revert_retry = None;
                     state.fault_watch = fault_watch(&gpu);
+                    if let Some(watchdog) = &state.watchdog {
+                        watchdog.unpark();
+                    }
                     state.config.armed_gpu = Some(gpu.id.clone());
                     state.config.hold_secs = Some(hold);
                 }
