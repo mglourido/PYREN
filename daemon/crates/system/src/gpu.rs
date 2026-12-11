@@ -128,13 +128,34 @@ impl GpuReader {
                 .unwrap_or("unknown")
                 .to_string();
 
-            // NVIDIA cards are already covered, with far better data, by nvidia-smi.
+            let slot = pci_slot(&device);
+
+            // A discrete GPU the kernel has put to sleep (runtime D3) is
+            // listed, but not read: on some drivers reading its counters
+            // or sensors wakes it, and a monitor that keeps the dGPU of a
+            // laptop powered costs more battery than it could ever report.
+            if runtime_suspended(&device) {
+                gpus.push(GpuMetrics {
+                    name: self.name_for(slot.as_deref(), &driver, &card),
+                    usage_percent: Some(0.0),
+                    temp_c: None,
+                    mem_used_mb: None,
+                    mem_total_mb: None,
+                    power_w: None,
+                    clock_mhz: None,
+                    integrated: slot.as_deref().map(is_on_the_root_bus),
+                    driver,
+                });
+                continue;
+            }
+
+            // NVIDIA cards are already covered, with far better data, by
+            // nvidia-smi - which the sampler skips while they sleep (above).
             if driver == "nvidia" {
                 continue;
             }
 
             let intel = matches!(driver.as_str(), "i915" | "xe");
-            let slot = pci_slot(&device);
 
             gpus.push(GpuMetrics {
                 name: self.name_for(slot.as_deref(), &driver, &card),
@@ -266,6 +287,38 @@ fn hwmon_value(device: &Path, attribute: &str) -> Option<f64> {
         }
     }
     None
+}
+
+/// Whether the PCI device's runtime power management has it asleep.
+fn runtime_suspended(device: &Path) -> bool {
+    fs::read_to_string(device.join("power/runtime_status")).is_ok_and(|s| s.trim() == "suspended")
+}
+
+/// Whether asking `nvidia-smi` would find every NVIDIA display device
+/// awake. It talks to every card it sees, and a card in runtime D3 is woken
+/// for the query - for the length of the driver's idle delay afterwards,
+/// which at one sample a second is for good. True where no such device is
+/// listed at all, so a machine this cannot read behaves as before.
+pub(crate) fn nvidia_awake() -> bool {
+    nvidia_awake_in(Path::new("/sys/bus/pci/devices"))
+}
+
+fn nvidia_awake_in(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return true;
+    };
+    let mut any = false;
+    for device in entries.filter_map(|e| e.ok()).map(|e| e.path()) {
+        let read = |name: &str| fs::read_to_string(device.join(name)).unwrap_or_default();
+        if read("vendor").trim() != "0x10de" || !read("class").trim().starts_with("0x03") {
+            continue;
+        }
+        any = true;
+        if !runtime_suspended(&device) {
+            return true;
+        }
+    }
+    !any
 }
 
 /// NVIDIA cards, via one `nvidia-smi` query.
@@ -736,6 +789,42 @@ fn parse_drm_client(text: &str) -> Option<DrmClient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pci_fixture(tag: &str, devices: &[(&str, &str, &str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pyren-gpu-pci-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (slot, vendor, class, status) in devices {
+            let device = root.join(slot);
+            fs::create_dir_all(device.join("power")).unwrap();
+            fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
+            fs::write(device.join("class"), format!("{class}\n")).unwrap();
+            fs::write(device.join("power/runtime_status"), format!("{status}\n")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_sleeping_nvidia_card_is_not_asked_after() {
+        let root = pci_fixture(
+            "asleep",
+            &[
+                ("0000:00:02.0", "0x8086", "0x030000", "active"),
+                ("0000:01:00.0", "0x10de", "0x030200", "suspended"),
+                // Its audio function is not a display device.
+                ("0000:01:00.1", "0x10de", "0x040300", "active"),
+            ],
+        );
+        assert!(!nvidia_awake_in(&root));
+    }
+
+    #[test]
+    fn an_awake_nvidia_card_or_none_at_all_is_asked_as_before() {
+        let awake = pci_fixture("awake", &[("0000:01:00.0", "0x10de", "0x030000", "active")]);
+        assert!(nvidia_awake_in(&awake));
+        let none = pci_fixture("none", &[("0000:00:02.0", "0x8086", "0x030000", "active")]);
+        assert!(nvidia_awake_in(&none));
+        assert!(nvidia_awake_in(Path::new("/nonexistent-pyren-pci")));
+    }
 
     #[test]
     fn a_stuck_nvidia_smi_cannot_stall_a_metrics_sample_forever() {

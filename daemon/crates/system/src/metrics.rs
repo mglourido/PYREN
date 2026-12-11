@@ -316,7 +316,7 @@ impl Sampler {
         // to threads without borrowing the whole sampler.
         let hwmon = &mut self.hwmon;
         let drm_usage = &mut self.drm_usage;
-        let nvidia_available = self.gpus.nvidia_smi_available();
+        let nvidia_available = self.gpus.nvidia_smi_available() && crate::gpu::nvidia_awake();
 
         thread::scope(|scope| {
             let hwmon_job = scope.spawn(|| hwmon.sample());
