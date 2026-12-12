@@ -255,6 +255,9 @@ struct State {
     /// the way for `manual_override_secs` after that.
     manual_override_at: Option<Instant>,
     last_auto_switch: Option<Msg>,
+    /// The last apply left the firmware profile alone because the GPU is
+    /// integrated-only. The mode is in force without that half.
+    firmware_blocked: bool,
     /// The last auto-switch failure written to the log, so a supervisor
     /// that keeps deciding the same thing logs it once rather than every
     /// tick. Cleared by a switch that takes effect.
@@ -288,6 +291,7 @@ impl State {
         self.expected = report.expected.clone();
         self.expected_at = Instant::now();
         self.overrides.clear();
+        self.firmware_blocked = report.refused_without_dgpu;
         // News from before the mode this daemon just applied.
         self.last_external = None;
     }
@@ -377,6 +381,10 @@ impl PowerModule {
             ..watch::Knobs::default()
         };
 
+        // Whether the last apply left the firmware profile alone because the
+        // GPU is integrated-only: shown by the app as a note, with the way out.
+        let mut firmware_blocked = false;
+
         // A hand-over between users is not a boot: the mode on file is the
         // one the person now in front of the machine was running.
         if config.restore_mode_on_start || pyren_core::handover::in_progress() {
@@ -385,19 +393,20 @@ impl PowerModule {
                 let before = backend::read_state();
                 let report = apply_profile(&before, saved, &mut config, &limit_paths);
                 expected = report.expected.clone();
-                if report.is_empty() {
+                firmware_blocked = report.refused_without_dgpu;
+                if !report.took_effect() {
                     // `failed` is empty when nothing was refused by a
-                    // write but nothing could be applied either (the
-                    // firmware locked out, or no mechanism): the same two
-                    // causes, and the same words, as a refused auto-switch.
-                    let why = if report.refused_without_dgpu {
-                        needs_dgpu(saved)
-                    } else {
-                        auto_switch_failure(saved, &report.failed)
-                    };
+                    // write but nothing could be applied either: no
+                    // mechanism on this machine, the same words as a
+                    // refused auto-switch.
+                    let why = auto_switch_failure(saved, &report.failed);
                     log_warn!("could not restore the saved power mode - {}", why.text);
                 } else {
-                    log_info!("restored power mode {saved:?}");
+                    if firmware_blocked {
+                        log_info!("restored power mode {saved:?} without the firmware profile (GPU integrated-only)");
+                    } else {
+                        log_info!("restored power mode {saved:?}");
+                    }
                     mode = saved;
                 }
             }
@@ -410,6 +419,7 @@ impl PowerModule {
             switcher: AutoSwitcher::default(),
             manual_override_at: None,
             last_auto_switch: None,
+            firmware_blocked,
             last_auto_failure: None,
             refused_auto: None,
             last_save_error: None,
@@ -515,7 +525,7 @@ impl PowerModule {
     /// one the user did.
     fn choose(&self, mode: PowerMode, source: &str) -> ApplyReport {
         let report = self.set_mode(mode, true, source);
-        if !report.is_empty() {
+        if report.took_effect() {
             lock(&self.state).switcher.adopt(mode);
         }
         report
@@ -538,7 +548,7 @@ impl PowerModule {
         state.record_apply(&report);
         // Only record the mode if something actually took effect; otherwise
         // the UI would show a mode the machine isn't in.
-        let took_effect = !report.is_empty();
+        let took_effect = report.took_effect();
         if took_effect {
             state.mode = mode;
             state.mode_generation = state
@@ -630,6 +640,7 @@ impl PowerModule {
                 "hot": state.switcher.is_hot(),
             },
             "lastAutoSwitch": state.last_auto_switch,
+            "firmwareBlockedByGpu": state.firmware_blocked,
             // What another program changed since this daemon last applied
             // a mode - see `watch`. Not rewritten, only reported.
             "overrides": state.overrides,
@@ -755,13 +766,7 @@ impl Module for PowerModule {
                     })?;
 
                 let report = self.choose(mode, "request");
-                if report.is_empty() && report.refused_without_dgpu {
-                    return Err(ModuleError::localised(
-                        ErrorKind::NotCapable,
-                        needs_dgpu(mode),
-                    ));
-                }
-                if report.is_empty() {
+                if !report.took_effect() {
                     // Every mechanism needs root; an unprivileged daemon
                     // failing here is the expected case in development, so
                     // say which one and why rather than a bare "failed".
@@ -1080,7 +1085,7 @@ fn supervise_once(
         }
         let report = apply_profile(&before, mode, &mut guard.config, paths);
         guard.record_apply(&report);
-        if !report.is_empty() {
+        if report.took_effect() {
             guard.mode = mode;
             guard.mode_generation = guard
                 .mode_generation
@@ -1106,11 +1111,7 @@ fn supervise_once(
             announce.publish(mode, "auto", generation);
         } else {
             guard.refused_auto = Some(attempt);
-            let failure = if report.refused_without_dgpu {
-                needs_dgpu(mode)
-            } else {
-                auto_switch_failure(mode, &report.failed)
-            };
+            let failure = auto_switch_failure(mode, &report.failed);
             let text = failure.text.clone();
             guard.last_auto_switch = Some(failure);
             // The supervisor decides the same thing every tick while the
@@ -1157,18 +1158,6 @@ fn auto_switch_failure(mode: PowerMode, failed: &[String]) -> Msg {
             "{mode} failed: {failed}"
         )
     }
-}
-
-/// The firmware refused `mode` because the discrete GPU is switched off
-/// (see `backend::refused_without_dgpu`). Said as what to do about it:
-/// the raw `Invalid argument` gives nobody a way forward.
-fn needs_dgpu(mode: PowerMode) -> Msg {
-    msg!(
-        "power.err.needsDgpu",
-        { "mode" => format!("{mode:?}") },
-        "{mode}: the firmware cannot change power modes while the GPU is in integrated-only \
-         mode. Switch the GPU to hybrid and restart."
-    )
 }
 
 /// The watcher loop: [`watch_once`] every [`watch::INTERVAL`], for as long
@@ -1888,7 +1877,8 @@ mod tests {
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
-    const MACHINE_ENV: [&str; 6] = [
+    const MACHINE_ENV: [&str; 7] = [
+        "PYREN_GPU_MUX_PATH",
         "PYREN_PLATFORM_PROFILE",
         "PYREN_CPU_ROOT",
         "PYREN_POWERCAP",
@@ -1934,6 +1924,19 @@ mod tests {
                 root,
                 _guard: guard,
             }
+        }
+
+        /// The firmware refusing every profile with `EINVAL` while the GPU
+        /// MUX says integrated-only: the profile file becomes a link to a
+        /// file the kernel rejects any text written to, and the MUX file
+        /// says integrated.
+        fn firmware_blocked_by_integrated_gpu(&self) {
+            let profile = self.root.join("platform_profile");
+            let _ = std::fs::remove_file(&profile);
+            std::os::unix::fs::symlink("/proc/self/oom_score_adj", &profile).unwrap();
+            let mux = self.root.join("gpu_mux_mode");
+            std::fs::write(&mux, "3").unwrap();
+            std::env::set_var("PYREN_GPU_MUX_PATH", &mux);
         }
 
         /// The adapter and battery as the kernel would show them.
@@ -2060,6 +2063,59 @@ mod tests {
             Some(false),
             "an event did not make the next pass see the new source"
         );
+    }
+
+    /// The requirement behind this one: the automatic switching must not go
+    /// dead because the discrete GPU is not there. The firmware refuses
+    /// every profile then, but the mode is still the daemon's to hold - the
+    /// fan curve follows it - so it is adopted, announced, and the skipped
+    /// firmware half is reported as a note and not as a failure.
+    #[test]
+    fn an_auto_switch_still_happens_when_the_gpu_is_integrated_only() {
+        let machine = Machine::new("integrated", true);
+        machine.firmware_blocked_by_integrated_gpu();
+        machine.supply(false, 5);
+        let module = auto_module(&machine);
+        let mut supply = supply::SupplyCache::new(false);
+
+        for _ in 0..3 {
+            one_pass(&module, &mut supply);
+        }
+
+        // Read straight away: the file this fixture calls the firmware
+        // profile never reads as a profile name, so the watcher - a second
+        // later - takes it for somebody else moving it.
+        assert_eq!(module.mode(), PowerMode::Eco);
+        {
+            let state = lock(&module.state);
+            assert!(state.refused_auto.is_none(), "it was recorded as refused");
+            assert!(state.last_auto_failure.is_none(), "it was logged as a failure");
+            // At least one, not exactly one: the module's own supervisor
+            // thread can make a pass of its own while this one runs.
+            assert!(state.mode_generation >= 1, "the switch was never announced");
+        }
+        assert_eq!(
+            module.call("getState", Value::Null).unwrap()["firmwareBlockedByGpu"],
+            true,
+            "the app is not told the firmware half was left out"
+        );
+    }
+
+    /// Same machine, asked by hand: the same answer, so the app's button and
+    /// the supervisor never disagree about what the GPU mode allows.
+    #[test]
+    fn a_manual_mode_is_accepted_when_the_gpu_is_integrated_only() {
+        let machine = Machine::new("integrated-manual", true);
+        machine.firmware_blocked_by_integrated_gpu();
+        machine.supply(true, 90);
+        let module = PowerModule::with_store(ConfigStore::at(machine.root.join("power-config")));
+
+        let reply = module
+            .call("setMode", json!({ "mode": "eco" }))
+            .expect("a mode the firmware cannot take for want of the GPU is still a mode");
+
+        assert_eq!(reply["firmwareBlockedByGpu"], true);
+        assert_eq!(module.mode(), PowerMode::Eco);
     }
 
     /// The regression this guards: a switch the firmware refuses is decided

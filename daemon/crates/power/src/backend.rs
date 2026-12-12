@@ -179,15 +179,26 @@ pub struct ApplyReport {
     /// The firmware refused its profile with `EINVAL` while the GPU MUX
     /// reported integrated-only. Some HP firmware cannot change profiles
     /// without the discrete GPU present. The rest of the mode is applied
-    /// anyway (see `record_profile_refusal`); when nothing else could be,
-    /// the caller can say why instead of passing a bare "Invalid argument" on.
-    #[serde(skip)]
+    /// anyway (see `record_profile_refusal`). Not a failure: the app shows
+    /// it as a note, with the way out (the GPU back to hybrid).
+    #[serde(rename = "firmwareBlockedByGpu")]
     pub(crate) refused_without_dgpu: bool,
 }
 
 impl ApplyReport {
     pub fn is_empty(&self) -> bool {
         self.applied.is_empty()
+    }
+
+    /// Whether the machine is now in the mode that was asked for.
+    ///
+    /// Something was written, or the only thing that was not is the
+    /// firmware profile, which cannot be while the GPU is integrated-only.
+    /// The mode still means something there - the fan curve drawn for it,
+    /// and whatever envelope it carries - so it is adopted, and the part
+    /// that was skipped is reported beside it instead of as a refusal.
+    pub fn took_effect(&self) -> bool {
+        !self.applied.is_empty() || self.refused_without_dgpu
     }
 }
 
