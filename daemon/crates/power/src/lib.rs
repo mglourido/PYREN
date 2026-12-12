@@ -1053,12 +1053,21 @@ fn supervise_once(
         // The whole profile, not just its OS half: a mode has to mean
         // the same thing whether the user picked it or the supervisor
         // did, or "Eco" would quietly be two different settings.
-        let before = backend::read_state();
+        //
+        // Whether to try at all is settled first, from one sysfs read.
+        // `read_state` starts processes (the OS power managers are asked
+        // what they are doing), and a refused switch is decided again on
+        // every pass the conditions hold: paying for that to find out it
+        // is not worth trying made this the supervisor's biggest cost.
         let attempt = AutoAttempt {
             mode,
             on_battery,
-            firmware_profile: before.platform_profile.is_some(),
+            firmware_profile: backend::read_platform_profile().is_some(),
         };
+        if !worth_trying(lock(state).refused_auto, attempt) {
+            return interval;
+        }
+        let before = backend::read_state();
         let mut guard = lock(state);
         if !worth_trying(guard.refused_auto, attempt) {
             return interval;
