@@ -769,6 +769,11 @@ fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
     // `User=`, a `CapabilityBoundingSet`) does not silently take the
     // reading away with no clue as to why.
     //
+    // MALLOC_ARENA_MAX caps glibc's per-thread malloc arenas. The daemon
+    // runs a dozen threads that mostly sleep and allocate little, and by
+    // default glibc may give each one an arena of its own whose freed pages
+    // linger in the resident set. Two arenas is plenty for that load.
+    //
     // ExecStopPost hands the fans back to the firmware (`pwm1_enable = 2`)
     // however the daemon ended. A clean stop already does this itself; the
     // line is for the ways it cannot - a crash, SIGKILL, an OOM kill - which
@@ -786,6 +791,7 @@ fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
          Type=simple\n\
          ExecStart={}\n\
          Environment=PYREN_SOCKET=/run/pyren/daemon.sock\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
          RuntimeDirectory=pyren\n\
          RuntimeDirectoryMode=0755\n\
          AmbientCapabilities=CAP_PERFMON\n\
