@@ -189,3 +189,61 @@ describe("Telemetry polling gate", () => {
     expect(announce).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("Telemetry while the window is hidden", () => {
+  it("asks only for fanStatus and records nothing, even on a detail route", async () => {
+    const telemetry = new Telemetry();
+    (telemetry as unknown as { detailActive: boolean }).detailActive = true;
+    telemetry.setHidden(true);
+    vi.mocked(daemon.systemMetrics).mockResolvedValue(metricsFixture);
+
+    await (telemetry as unknown as { pollOnce(): Promise<void> }).pollOnce();
+
+    expect(daemon.systemMetrics).not.toHaveBeenCalled();
+    expect(daemon.fanStatus).toHaveBeenCalledTimes(1);
+    expect(telemetry.cpuUsageHistory.length).toBe(0);
+    expect(telemetry.demo).toBe(false);
+  });
+
+  it("still announces an outage while hidden", async () => {
+    const telemetry = new Telemetry();
+    telemetry.setHidden(true);
+    const announce = vi.mocked(notifications.notifyDaemonUnreachable);
+    announce.mockClear();
+    vi.mocked(daemon.fanStatus).mockRejectedValue(new Error("daemon unreachable"));
+    const poll = () => (telemetry as unknown as { pollOnce(): Promise<void> }).pollOnce();
+
+    await poll();
+    await poll();
+
+    expect(announce).toHaveBeenCalledTimes(1);
+  });
+
+  it("slows the timer while hidden and polls at once when shown again", async () => {
+    vi.useFakeTimers();
+    try {
+      const telemetry = new Telemetry();
+      (telemetry as unknown as { detailActive: boolean }).detailActive = true;
+      vi.mocked(daemon.systemMetrics).mockResolvedValue(metricsFixture);
+      telemetry.start();
+      await vi.advanceTimersByTimeAsync(0);
+      telemetry.setHidden(true);
+      vi.mocked(daemon.fanStatus).mockClear();
+      vi.mocked(daemon.systemMetrics).mockClear();
+
+      // Five configured intervals pass, but the hidden timer has not fired.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(daemon.fanStatus).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(daemon.fanStatus).toHaveBeenCalledTimes(1);
+      expect(daemon.systemMetrics).not.toHaveBeenCalled();
+
+      telemetry.setHidden(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(daemon.systemMetrics).toHaveBeenCalledWith(false);
+      telemetry.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -104,6 +104,12 @@
     void settings.hydrate();
     void hardware.hydrate().then(() => hardware.syncFromDaemon());
     void lightingPresets.hydrate();
+    // Before `start()`, so a window that starts minimised to the tray
+    // begins on the slow interval instead of polling fast until the first
+    // `visibilitychange`.
+    const followVisibility = () => telemetry.setHidden(document.hidden);
+    followVisibility();
+    document.addEventListener("visibilitychange", followVisibility);
     telemetry.start();
     void telemetry.loadSystemInfo();
     // Started here rather than per-page: the mode can change while any
@@ -118,6 +124,7 @@
     // most - see `maybeAutoCheckForUpdate`.
     void maybeAutoCheckForUpdate();
     return () => {
+      document.removeEventListener("visibilitychange", followVisibility);
       telemetry.stop();
       stopWatching();
       stopNotifications();

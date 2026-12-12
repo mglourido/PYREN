@@ -57,6 +57,13 @@ export function isDetailRoute(pathname: string): boolean {
  *  a detail route is being viewed continuously - see `isDetailRoute`). */
 const HISTORY = 60;
 
+/**
+ * The poll interval while the window is hidden. Only `fanStatus()` is
+ * asked for then, so this sets how soon a daemon that went away is noticed:
+ * the notification fires on the second missed poll, so within 30 s.
+ */
+const HIDDEN_INTERVAL_MS = 15_000;
+
 export type Series = { label: string; color: string; values: number[] };
 
 function pushCapped(values: number[], value: number): number[] {
@@ -147,6 +154,20 @@ export class Telemetry {
    * regardless of route.
    */
   private detailActive = false;
+  /**
+   * Whether the window is hidden: sent to the tray or minimised, as the
+   * webview reports it through `document.hidden`. While hidden, nothing is
+   * drawn, so the metrics and the process table are not asked for and the
+   * history is not extended. `fanStatus()` keeps running, at
+   * `HIDDEN_INTERVAL_MS`, because the daemon-down notification and the
+   * fan-floor bell are meant for exactly the time the window is away.
+   */
+  private hidden = false;
+
+  /** Whether this tick should fetch and record live readings. */
+  private get wantsDetail(): boolean {
+    return this.detailActive && !this.hidden;
+  }
 
   /**
    * The configured interval, floored at 250 ms. A settings file holding 0
@@ -154,6 +175,7 @@ export class Telemetry {
    * as fast as the browser will allow and never lets the page paint.
    */
   private get intervalMs(): number {
+    if (this.hidden) return HIDDEN_INTERVAL_MS;
     const value = settings.current.pollIntervalMs;
     return Number.isFinite(value) ? Math.max(250, value) : 2000;
   }
@@ -233,6 +255,20 @@ export class Telemetry {
     }
   }
 
+  /** Driven from the root layout on `visibilitychange`. Hiding slows the
+   *  timer to `HIDDEN_INTERVAL_MS`; showing restores the configured
+   *  interval and polls at once, so the page does not open on readings
+   *  from before it was hidden. */
+  setHidden(hidden: boolean) {
+    if (hidden === this.hidden) return;
+    this.hidden = hidden;
+    this.restart();
+    if (!hidden) {
+      void this.poll();
+      void this.pollProcesses();
+    }
+  }
+
   /**
    * Asked once per connection to the daemon rather than on every poll:
    * the answer only changes when a driver is installed (the wizard reports
@@ -273,6 +309,9 @@ export class Telemetry {
 
   private async pollOnce() {
     let reachable = false;
+    // Read once: the window may be hidden or shown while the calls are out,
+    // and the tick has to fetch, apply and record against the same answer.
+    const detail = this.wantsDetail;
 
     // Started together, applied in order. These are two independent round
     // trips to the daemon and awaiting them one after the other made every
@@ -288,11 +327,11 @@ export class Telemetry {
     // skips the process table here too - see `pollProcesses()`, which
     // fetches it on its own, longer-spaced timer.
     const [metrics, fan] = await Promise.allSettled([
-      this.detailActive ? daemon.systemMetrics(false) : Promise.resolve(null),
+      detail ? daemon.systemMetrics(false) : Promise.resolve(null),
       daemon.fanStatus(),
     ]);
 
-    if (this.detailActive) {
+    if (detail) {
       if (metrics.status === "fulfilled" && metrics.value) {
         reachable = true;
         this.applyMetrics(metrics.value);
@@ -345,14 +384,14 @@ export class Telemetry {
 
     this.demo = !reachable;
     if (reachable) this.daemonError = null;
-    if (this.detailActive) this.record();
+    if (detail) this.record();
   }
 
   /** Refreshes only the process table, on its own timer - see
    *  `processIntervalMs`. Guarded against overlap the same way `poll()` is,
    *  and skipped while no detail route is on screen. */
   private async pollProcesses() {
-    if (!this.detailActive || this.pollingProcesses) return;
+    if (!this.wantsDetail || this.pollingProcesses) return;
     this.pollingProcesses = true;
     try {
       this.processes = (await daemon.systemMetrics(true)).processes;
