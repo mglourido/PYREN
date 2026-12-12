@@ -49,6 +49,7 @@
     type RgbStatus,
   } from "$lib/api/daemon";
   import { frame } from "$lib/lighting-effects";
+  import { previewClock } from "$lib/preview-clock.svelte";
   import { t, tm } from "$lib/i18n/index.svelte";
   import { telemetry } from "$lib/stores/telemetry.svelte";
   import { lightingPresets, type LightingPreset } from "$lib/stores/lighting-presets.svelte";
@@ -182,19 +183,18 @@
       .then((list) => (effectList = list))
       .catch(() => (effectList = null));
 
-    // The preview's clock. Only draws while an effect is on screen, and
-    // stops with the page.
-    const began = performance.now();
-    let raf = requestAnimationFrame(function tick(now) {
-      if (mode === "effect") preview = frame(effect, (now - began) / 1000);
-      raf = requestAnimationFrame(tick);
-    });
     return () => {
-      cancelAnimationFrame(raf);
       clearTimeout(brightnessTimer);
       clearTimeout(effectTimer);
     };
   });
+
+  // The preview's clock: runs only while an effect is selected, and stops
+  // with the page.
+  previewClock(
+    () => mode === "effect",
+    (seconds) => (preview = frame(effect, seconds)),
+  );
 
   /** Writes the current controls to the strip. `static` sends one colour
    *  rather than four identical ones, which is the call the daemon has for
