@@ -693,6 +693,9 @@ export type PowerState = {
   thermal: ThermalState;
   /** Why the supervisor last moved the mode. Translatable - render with `tm()`. */
   lastAutoSwitch: Msg | null;
+  /** The GPU is integrated-only, so the firmware refuses its own profile.
+   *  The mode is in force without that half; not an error. */
+  firmwareBlockedByGpu: boolean;
   /** Knobs another program changed since the daemon last applied a mode.
    *  The daemon reports them and does not write them again. */
   overrides: PowerOverride[];

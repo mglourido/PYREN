@@ -383,6 +383,23 @@
       </p>
     {/if}
 
+    <!-- The firmware half of a mode cannot be applied with the GPU
+         integrated-only. Modes still switch (the fans and the limits follow
+         them), so this is a note, not an error. Read from the state the page
+         already has: no extra call and no timer. -->
+    {#if hardware.power?.firmwareBlockedByGpu}
+      <p class="feedback warn">
+        {t("performance.firmwareBlocked")}
+        {#if hardware.state.gpuMode === "hybrid"}
+          {t("graphics.rebootNeeded")}
+        {:else}
+          <button class="inline" onclick={() => hardware.setGpuMode("hybrid")}>
+            {t("performance.firmwareBlockedAction")}
+          </button>
+        {/if}
+      </p>
+    {/if}
+
     <!-- Only while the supervisor is on: with it off this would be news
          from before, reading as though it were still acting. -->
     {#if hardware.power?.auto.enabled && hardware.power.lastAutoSwitch}
@@ -853,6 +870,17 @@
 
   .feedback.warn {
     color: var(--warn);
+  }
+
+  .feedback .inline {
+    margin-left: 6px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
 
   .feedback.err {
