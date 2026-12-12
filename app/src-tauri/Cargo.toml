@@ -1,6 +1,6 @@
 [package]
 name = "pyren"
-version = "0.4.1"
+version = "0.4.2"
 description = "Pyren - gaming hub for Linux"
 authors = ["pyren contributors"]
 edition = "2021"
