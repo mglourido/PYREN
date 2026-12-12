@@ -748,13 +748,8 @@ fn remove_modprobe_conf() -> Result<String, String> {
 
 const SERVICE_PATH: &str = "/etc/systemd/system/pyren-daemon.service";
 
-fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
-    let binary = context
-        .daemon_binary
-        .clone()
-        .or_else(|| std::env::current_exe().ok())
-        .ok_or_else(|| "could not determine the daemon's own path".to_string())?;
-
+/// The systemd unit for the daemon at `binary`.
+fn service_unit_text(binary: &Path) -> String {
     // Socket lives under /run so it disappears on reboot; RuntimeDirectory
     // makes systemd create and clean it up. The directory stays traversable
     // by everyone on purpose - the gate is the socket inside it, which the
@@ -781,7 +776,22 @@ fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
     // the driver's keep-alive. `$$` is systemd's escape for a literal `$`,
     // and the trailing `true` keeps a machine with no such file from
     // reporting the stop as failed.
-    let unit = format!(
+    //
+    // The hardening lines take away what this daemon never does, and stop
+    // there. It cannot be sandboxed the usual way: it writes sysfs and
+    // the powercap and MSR files (no `ProtectKernelTunables`), loads the
+    // patched driver (no `ProtectKernelModules`), reads the kernel log for
+    // the driver check (no `ProtectKernelLogs`), attaches BPF programs to
+    // the root cgroup (no `ProtectControlGroups`), builds modules and reads
+    // every user's `~/.config` (no `ProtectSystem`, `ProtectHome` or
+    // `PrivateTmp`), and starts `nvidia-smi`, which maps executable memory
+    // (no `MemoryDenyWriteExecute`). What is left is cheap and safe:
+    // no gaining privileges through a setuid program, no realtime
+    // scheduling, no changing the clock or hostname, no 32-bit syscalls,
+    // and sockets only of the four families it uses - local, netlink (the
+    // kernel's uevents, `ip`, `tc`) and IP (the X server `nvidia-settings`
+    // talks to).
+    format!(
         "[Unit]\n\
          Description=Pyren hardware daemon\n\
          Documentation=https://github.com/mglourido/PYREN\n\
@@ -798,11 +808,29 @@ fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
          ExecStopPost=/bin/sh -c 'for f in /sys/devices/platform/hp-wmi/hwmon/hwmon*/pwm1_enable; do [ -w \"$$f\" ] && echo 2 > \"$$f\"; done; true'\n\
          Restart=on-failure\n\
          RestartSec=5\n\
+         NoNewPrivileges=yes\n\
+         LockPersonality=yes\n\
+         RestrictRealtime=yes\n\
+         RestrictSUIDSGID=yes\n\
+         ProtectHostname=yes\n\
+         ProtectClock=yes\n\
+         SystemCallArchitectures=native\n\
+         RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
         binary.display()
-    );
+    )
+}
+
+fn write_service_unit(context: &ExecuteContext) -> Result<String, String> {
+    let binary = context
+        .daemon_binary
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| "could not determine the daemon's own path".to_string())?;
+
+    let unit = service_unit_text(&binary);
 
     fs::write(SERVICE_PATH, unit).map_err(|e| format!("writing {SERVICE_PATH}: {e}"))?;
     Ok(format!("wrote {SERVICE_PATH}"))
@@ -883,6 +911,49 @@ mod tests {
     use super::*;
     use crate::plan::{plan, Action, PlanOptions, Step};
     use std::os::unix::fs::PermissionsExt;
+
+    /// What the unit must keep saying, and what it must not start saying:
+    /// each of the second list is a directive that would silently break a
+    /// feature this daemon has (see the comment in `service_unit_text`).
+    #[test]
+    fn the_unit_is_hardened_only_as_far_as_the_daemon_allows() {
+        let unit = service_unit_text(Path::new("/usr/local/bin/pyren-daemon"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/pyren-daemon\n"));
+        for kept in [
+            "NoNewPrivileges=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            "AmbientCapabilities=CAP_PERFMON",
+            "Environment=MALLOC_ARENA_MAX=2",
+            "Restart=on-failure",
+        ] {
+            assert!(unit.lines().any(|l| l == kept), "the unit lost `{kept}`");
+        }
+        for broken in [
+            "ProtectKernelTunables",
+            "ProtectKernelModules",
+            "ProtectKernelLogs",
+            "ProtectControlGroups",
+            "ProtectSystem",
+            "ProtectHome",
+            "PrivateTmp",
+            "PrivateDevices",
+            "MemoryDenyWriteExecute",
+            "CapabilityBoundingSet",
+            "User=",
+        ] {
+            assert!(
+                !unit.contains(broken),
+                "`{broken}` would take away something the daemon does"
+            );
+        }
+        // Three sections, in order, and every line in them a directive.
+        let sections: Vec<&str> = unit.lines().filter(|l| l.starts_with('[')).collect();
+        assert_eq!(sections, ["[Unit]", "[Service]", "[Install]"]);
+        assert!(unit
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('['))
+            .all(|l| l.contains('=')));
+    }
 
     /// The hook runs on every suspend of every machine with the service.
     /// It must hand both halves to the daemon with `--if-enabled` - never
