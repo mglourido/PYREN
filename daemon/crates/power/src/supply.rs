@@ -30,13 +30,21 @@ pub struct PowerSupplyState {
 
 impl PowerSupplyState {
     pub fn read() -> Self {
+        Self::read_with_mains().0
+    }
+
+    /// The state, and whether an adapter reading went into it. Without one
+    /// "on battery" is judged by the battery's own status, which changes
+    /// without any adapter event to say so - see [`SupplyCache`].
+    fn read_with_mains() -> (Self, bool) {
         let Ok(entries) = fs::read_dir(power_supply_root()) else {
-            return Self {
+            let none = Self {
                 on_battery: None,
                 battery_percent: None,
                 battery_status: None,
                 has_battery: false,
             };
+            return (none, false);
         };
 
         let mut mains_online: Option<bool> = None;
@@ -81,12 +89,13 @@ impl PowerSupplyState {
             (true, None) => battery_status.as_deref().map(|s| s == "Discharging"),
         };
 
-        Self {
+        let state = Self {
             on_battery,
             battery_percent,
             battery_status,
             has_battery,
-        }
+        };
+        (state, mains_online.is_some())
     }
 }
 
@@ -109,6 +118,9 @@ pub(crate) const MAX_AGE: Duration = Duration::from_secs(60);
 pub(crate) struct SupplyCache {
     listening: bool,
     held: Option<(PowerSupplyState, Instant)>,
+    /// Whether the held reading had an adapter in it. One that did not is
+    /// judged by the battery's status, which no adapter event announces.
+    held_has_mains: bool,
 }
 
 impl SupplyCache {
@@ -116,6 +128,7 @@ impl SupplyCache {
         Self {
             listening,
             held: None,
+            held_has_mains: false,
         }
     }
 
@@ -125,15 +138,16 @@ impl SupplyCache {
     }
 
     pub(crate) fn read(&mut self) -> PowerSupplyState {
-        if self.listening {
+        if self.listening && self.held_has_mains {
             if let Some((state, at)) = &self.held {
                 if at.elapsed() < MAX_AGE {
                     return state.clone();
                 }
             }
         }
-        let state = PowerSupplyState::read();
+        let (state, has_mains) = PowerSupplyState::read_with_mains();
         self.held = Some((state.clone(), Instant::now()));
+        self.held_has_mains = has_mains;
         state
     }
 }
@@ -152,23 +166,53 @@ mod cache_tests {
         assert!(cache.held.as_ref().unwrap().1 > first);
     }
 
-    #[test]
-    fn a_listening_cache_holds_until_told_or_old() {
+    fn fixture() -> PowerSupplyState {
+        PowerSupplyState {
+            on_battery: Some(true),
+            battery_percent: Some(50.0),
+            battery_status: Some("Discharging".into()),
+            has_battery: true,
+        }
+    }
+
+    /// A cache already holding `fixture()`, as if read `age` ago.
+    fn holding(has_mains: bool, age: Duration) -> SupplyCache {
         let mut cache = SupplyCache::new(true);
-        cache.read();
-        let first = cache.held.as_ref().unwrap().1;
-        std::thread::sleep(Duration::from_millis(5));
-        cache.read();
-        assert_eq!(cache.held.as_ref().unwrap().1, first, "re-read without cause");
+        cache.held = Some((fixture(), Instant::now() - age));
+        cache.held_has_mains = has_mains;
+        cache
+    }
 
-        cache.invalidate();
-        cache.read();
-        assert!(cache.held.as_ref().unwrap().1 > first, "not re-read after a change");
+    #[test]
+    fn a_listening_cache_serves_a_fresh_reading_without_reading() {
+        let mut cache = holding(true, Duration::from_secs(1));
+        let at = cache.held.as_ref().unwrap().1;
+        let state = cache.read();
+        assert_eq!(state.battery_percent, Some(50.0), "it read the machine instead");
+        assert_eq!(cache.held.as_ref().unwrap().1, at);
+    }
 
-        let (state, _) = cache.held.take().unwrap();
-        cache.held = Some((state, Instant::now() - MAX_AGE - Duration::from_secs(1)));
-        let stale = cache.held.as_ref().unwrap().1;
+    #[test]
+    fn a_change_or_old_age_means_reading_again() {
+        let mut invalidated = holding(true, Duration::from_secs(1));
+        invalidated.invalidate();
+        assert!(invalidated.held.is_none());
+        invalidated.read();
+        assert!(invalidated.held.is_some());
+
+        let mut old = holding(true, MAX_AGE + Duration::from_secs(1));
+        let at = old.held.as_ref().unwrap().1;
+        old.read();
+        assert!(old.held.as_ref().unwrap().1 > at, "an old reading was trusted");
+    }
+
+    #[test]
+    fn a_reading_without_an_adapter_is_never_trusted() {
+        // "On battery" then comes from the battery's own status, which
+        // changes with no adapter event to announce it.
+        let mut cache = holding(false, Duration::from_secs(1));
+        let at = cache.held.as_ref().unwrap().1;
         cache.read();
-        assert!(cache.held.as_ref().unwrap().1 > stale, "an old reading was trusted");
+        assert!(cache.held.as_ref().unwrap().1 > at);
     }
 }

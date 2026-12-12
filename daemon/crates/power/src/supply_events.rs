@@ -7,7 +7,8 @@
 //!
 //! The kernel announces a change on the uevent socket, where the adapter
 //! being plugged in or out, and the battery changing level or status, show
-//! up as `SUBSYSTEM=power_supply`. This listens for those, and the
+//! up as `SUBSYSTEM=power_supply`. This listens for those (the adapter's,
+//! not the battery's, which chatter while charging), and the
 //! supervisor re-reads the supply only after one (or after
 //! [`crate::supply::MAX_AGE`], for a battery that changes level without
 //! saying so).
@@ -104,10 +105,23 @@ impl SupplyEvents {
 
 /// A kernel uevent is `action@devpath`, then NUL-separated `KEY=value`
 /// pairs.
+///
+/// Only a change to something that is *not* the battery counts: the
+/// adapter or a USB-C source being plugged or unplugged is what moves
+/// "on battery". The battery itself reports a change about once a second
+/// while it charges (the controller's rate moves), and treating each as
+/// news would re-read the supply on every pass - the very cost this avoids.
+/// The battery's level is covered by [`crate::supply::MAX_AGE`] instead.
 fn is_power_supply(message: &[u8]) -> bool {
-    message
-        .split(|b| *b == 0)
-        .any(|field| field == b"SUBSYSTEM=power_supply")
+    let mut about_supply = false;
+    for field in message.split(|b| *b == 0) {
+        match field {
+            b"SUBSYSTEM=power_supply" => about_supply = true,
+            b"POWER_SUPPLY_TYPE=Battery" => return false,
+            _ => {}
+        }
+    }
+    about_supply
 }
 
 #[cfg(test)]
@@ -118,6 +132,12 @@ mod tests {
     fn a_power_supply_event_is_recognised() {
         let message = b"change@/devices/LNXSYSTM:00/ACPI0003:00/power_supply/ADP1\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_ONLINE=0\0";
         assert!(is_power_supply(message));
+    }
+
+    #[test]
+    fn the_battery_reporting_its_rate_is_not_news() {
+        let message = b"change@/devices/LNXSYSTM:00/PNP0C0A:00/power_supply/BAT0\0ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_TYPE=Battery\0POWER_SUPPLY_STATUS=Charging\0";
+        assert!(!is_power_supply(message));
     }
 
     #[test]
