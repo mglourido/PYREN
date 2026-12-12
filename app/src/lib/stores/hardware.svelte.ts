@@ -11,6 +11,7 @@
 
 import {
   daemon,
+  DaemonRefusal,
   errorText,
   onDaemonEvent,
   type ApplyReport,
@@ -294,6 +295,7 @@ class HardwareStore {
   }
 
   async setPowerMode(mode: PowerMode) {
+    const previous = this.state.powerMode;
     this.set("powerMode", mode);
     // The fan mode is the user's choice in every power mode now, not just
     // Unlimited - the daemon keeps one curve and honours it whatever the
@@ -305,6 +307,14 @@ class HardwareStore {
       // pick up the override countdown it now reports.
       void this.syncFromDaemon();
     } catch (e) {
+      // The daemon answered and applied nothing, so the machine is still in
+      // the previous mode: showing the new one would be a mode it is not
+      // in. An unreachable daemon is different - the choice is kept
+      // locally, like every other write here. A later click owns the
+      // selection, so only this request's own mode is put back.
+      if (e instanceof DaemonRefusal && this.state.powerMode === mode) {
+        this.set("powerMode", previous);
+      }
       this.lastError = errorText(e);
       this.lastApply = null;
     }
