@@ -178,8 +178,9 @@ pub struct ApplyReport {
     pub(crate) rolled_back: bool,
     /// The firmware refused its profile with `EINVAL` while the GPU MUX
     /// reported integrated-only. Some HP firmware cannot change profiles
-    /// without the discrete GPU present, so the caller can say that
-    /// instead of passing a bare "Invalid argument" on.
+    /// without the discrete GPU present. The rest of the mode is applied
+    /// anyway (see `record_profile_refusal`); when nothing else could be,
+    /// the caller can say why instead of passing a bare "Invalid argument" on.
     #[serde(skip)]
     pub(crate) refused_without_dgpu: bool,
 }
@@ -370,18 +371,11 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
             Step::PlatformProfile(profile) => match write_platform_profile(profile) {
                 Ok(()) => report.applied.push(format!("platform_profile={profile}")),
                 Err(e) => {
-                    // The firmware profile is what a mode *is* (it moves
-                    // the EC's fan curve). An OS profile left in the new
-                    // mode over a firmware still in the old one is a
-                    // machine in neither, so the OS half is put back too.
-                    report.refused_without_dgpu = e.without_dgpu;
-                    report.failed.push(format!("platform_profile: {}", e.text));
-                    report
-                        .failed
-                        .extend(roll_back(&before, auto_cpufreq_before.as_deref(), &done));
-                    report.applied.clear();
-                    report.rolled_back = true;
-                    break;
+                    if !record_profile_refusal(&mut report, e, || {
+                        roll_back(&before, auto_cpufreq_before.as_deref(), &done)
+                    }) {
+                        break;
+                    }
                 }
             },
             Step::PowerProfilesDaemon(profile) => match set_power_profiles(profile) {
@@ -419,6 +413,40 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
     report
 }
 
+/// Records a refused firmware profile in `report`. Returns whether the
+/// apply carries on.
+///
+/// The firmware profile is what a mode *is* (it moves the EC's fan curve).
+/// An OS profile left in the new mode over a firmware still in the old one
+/// is a machine in neither, so the OS half is put back (`roll_back`) and
+/// nothing after it is applied.
+///
+/// Except when the firmware refused only because the GPU is in
+/// integrated-only mode. Then no profile change can ever succeed while the
+/// MUX stays there, so "a machine in neither" is not a passing state that
+/// a retry fixes. Undoing everything would leave every mode with no effect
+/// at all. The OS half and the envelope still mean something - lower CPU
+/// limits in Eco - and the user chose integrated-only knowing the dGPU is
+/// gone, so the mode goes ahead without the firmware half and without
+/// reporting it as a failure.
+fn record_profile_refusal(
+    report: &mut ApplyReport,
+    refusal: ProfileRefusal,
+    roll_back: impl FnOnce() -> Vec<String>,
+) -> bool {
+    report.refused_without_dgpu = refusal.without_dgpu;
+    if refusal.without_dgpu {
+        return true;
+    }
+    report
+        .failed
+        .push(format!("platform_profile: {}", refusal.text));
+    report.failed.extend(roll_back());
+    report.applied.clear();
+    report.rolled_back = true;
+    false
+}
+
 /// Writes the firmware profile and reads it back.
 ///
 /// Some firmware accepts the write and keeps its old profile - HP refuses
@@ -426,16 +454,10 @@ pub fn apply(_before: &BackendState, mode: PowerMode, os_profile: bool) -> Apply
 /// success. The file afterwards is the only answer that means anything.
 fn write_platform_profile(profile: &str) -> Result<(), ProfileRefusal> {
     if let Err(e) = fs::write(platform_profile_path(), profile) {
-        let without_dgpu = refused_without_dgpu(&e, pyren_gpu::current_mode());
-        let text = if without_dgpu {
-            format!(
-                "{e}; the GPU is in integrated-only mode, and this firmware cannot \
-                 change its profile without the discrete GPU - switch to hybrid and restart"
-            )
-        } else {
-            e.to_string()
-        };
-        return Err(ProfileRefusal { text, without_dgpu });
+        return Err(ProfileRefusal {
+            text: e.to_string(),
+            without_dgpu: refused_without_dgpu(&e, pyren_gpu::current_mode()),
+        });
     }
     let text = match read_platform_profile() {
         Some(now) if now == profile => return Ok(()),
@@ -1069,6 +1091,54 @@ mod tests {
         // Integrated-only does not explain a write that failed otherwise.
         let eacces = std::io::Error::from_raw_os_error(13);
         assert!(!refused_without_dgpu(&eacces, Some(GpuMuxMode::Integrated)));
+    }
+
+    fn report_with_os_half_applied() -> ApplyReport {
+        ApplyReport {
+            applied: vec!["power-profiles-daemon=power-saver".into()],
+            failed: Vec::new(),
+            expected: Knobs::default(),
+            rolled_back: false,
+            refused_without_dgpu: false,
+        }
+    }
+
+    #[test]
+    fn a_refusal_for_want_of_the_dgpu_keeps_the_rest_of_the_mode() {
+        let mut report = report_with_os_half_applied();
+        let refusal = ProfileRefusal {
+            text: "Invalid argument (os error 22)".into(),
+            without_dgpu: true,
+        };
+
+        let carry_on = record_profile_refusal(&mut report, refusal, || {
+            panic!("integrated-only must not roll the OS half back")
+        });
+
+        assert!(carry_on);
+        assert!(report.refused_without_dgpu);
+        assert!(!report.rolled_back);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.applied, vec!["power-profiles-daemon=power-saver"]);
+    }
+
+    #[test]
+    fn any_other_refusal_rolls_the_mode_back() {
+        let mut report = report_with_os_half_applied();
+        let refusal = ProfileRefusal {
+            text: "asked for low-power, the firmware kept balanced".into(),
+            without_dgpu: false,
+        };
+
+        let carry_on = record_profile_refusal(&mut report, refusal, Vec::new);
+
+        assert!(!carry_on);
+        assert!(report.rolled_back);
+        assert!(report.is_empty());
+        assert_eq!(
+            report.failed,
+            vec!["platform_profile: asked for low-power, the firmware kept balanced"]
+        );
     }
 
     #[test]
