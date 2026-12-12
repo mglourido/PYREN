@@ -386,10 +386,16 @@ impl PowerModule {
                 let report = apply_profile(&before, saved, &mut config, &limit_paths);
                 expected = report.expected.clone();
                 if report.is_empty() {
-                    log_warn!(
-                        "could not restore power mode {saved:?}: {}",
-                        report.failed.join("; ")
-                    );
+                    // `failed` is empty when nothing was refused by a
+                    // write but nothing could be applied either (the
+                    // firmware locked out, or no mechanism): the same two
+                    // causes, and the same words, as a refused auto-switch.
+                    let why = if report.refused_without_dgpu {
+                        needs_dgpu(saved)
+                    } else {
+                        auto_switch_failure(saved, &report.failed)
+                    };
+                    log_warn!("could not restore the saved power mode - {}", why.text);
                 } else {
                     log_info!("restored power mode {saved:?}");
                     mode = saved;

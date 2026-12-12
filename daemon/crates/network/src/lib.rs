@@ -442,7 +442,7 @@ impl NetworkModule {
                 Ok(engine)
             }
             Err(reason) => {
-                log_info!("per-process networking unavailable: {}", reason.text);
+                log_warn!("per-process networking unavailable: {}", reason.text);
                 Err(reason)
             }
         };
