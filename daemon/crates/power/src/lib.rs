@@ -1879,6 +1879,219 @@ mod tests {
         }
     }
 
+    /// A fake machine for the supervisor's passes: a power-supply class
+    /// the test can change, a firmware profile (or none), and a `busctl`
+    /// that does nothing but count how often the backends were asked.
+    /// Holds the environment lock, and undoes the environment on drop.
+    struct Machine {
+        root: std::path::PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    const MACHINE_ENV: [&str; 6] = [
+        "PYREN_PLATFORM_PROFILE",
+        "PYREN_CPU_ROOT",
+        "PYREN_POWERCAP",
+        "PYREN_TOOLS_DIR",
+        "PYREN_POWER_SUPPLY",
+        "PYREN_MSR_ROOT",
+    ];
+
+    impl Machine {
+        fn new(tag: &str, firmware_profile: bool) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let guard = POWER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir()
+                .join(format!("pyren-power-pass-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            if firmware_profile {
+                std::fs::write(root.join("platform_profile"), "balanced").unwrap();
+                std::fs::write(
+                    root.join("platform_profile_choices"),
+                    "low-power balanced performance",
+                )
+                .unwrap();
+            }
+            let busctl = root.join("bin/busctl");
+            std::fs::write(
+                &busctl,
+                format!("#!/bin/sh\necho asked >> {}\nexit 1\n", root.join("busctl.log").display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&busctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for (name, path) in [
+                ("PYREN_PLATFORM_PROFILE", root.join("platform_profile")),
+                ("PYREN_CPU_ROOT", root.join("cpu")),
+                ("PYREN_POWERCAP", root.join("powercap")),
+                ("PYREN_TOOLS_DIR", root.join("bin")),
+                ("PYREN_POWER_SUPPLY", root.join("supply")),
+                ("PYREN_MSR_ROOT", root.join("msr")),
+            ] {
+                std::env::set_var(name, path);
+            }
+            Self {
+                root,
+                _guard: guard,
+            }
+        }
+
+        /// The adapter and battery as the kernel would show them.
+        fn supply(&self, adapter_online: bool, battery_percent: u8) {
+            let dir = self.root.join("supply");
+            for (name, kind, files) in [
+                (
+                    "ADP1",
+                    "Mains",
+                    vec![("online", if adapter_online { "1" } else { "0" }.to_string())],
+                ),
+                (
+                    "BAT0",
+                    "Battery",
+                    vec![
+                        ("capacity", battery_percent.to_string()),
+                        (
+                            "status",
+                            if adapter_online { "Charging" } else { "Discharging" }.to_string(),
+                        ),
+                    ],
+                ),
+            ] {
+                std::fs::create_dir_all(dir.join(name)).unwrap();
+                std::fs::write(dir.join(name).join("type"), kind).unwrap();
+                for (file, value) in files {
+                    std::fs::write(dir.join(name).join(file), value).unwrap();
+                }
+            }
+        }
+
+        /// How many times the backends were asked what they were doing.
+        fn backends_asked(&self) -> usize {
+            std::fs::read_to_string(self.root.join("busctl.log"))
+                .map(|log| log.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn firmware_profile(&self) -> String {
+            std::fs::read_to_string(self.root.join("platform_profile"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            for name in MACHINE_ENV {
+                std::env::remove_var(name);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// A module with auto-switching on and a confirmation of one sample, so
+    /// a pass either acts or visibly does not. Its own supervisor thread
+    /// is parked behind a long interval: the test drives the passes.
+    fn auto_module(machine: &Machine) -> PowerModule {
+        let module = PowerModule::with_store(ConfigStore::at(machine.root.join("power-config")));
+        lock(&module.state).config.auto = AutoConfig {
+            enabled: true,
+            samples_to_switch: 1,
+            interval_secs: 3600,
+            ..AutoConfig::default()
+        };
+        module
+    }
+
+    /// One supervisor pass, the way the thread makes it, with no sensors so
+    /// the host's own temperature cannot decide anything.
+    fn one_pass(module: &PowerModule, supply: &mut supply::SupplyCache) {
+        supervise_once(
+            &module.state,
+            &module.store,
+            &module.limits,
+            &module.announce,
+            &Sensors::default(),
+            supply,
+        );
+    }
+
+    /// A nearly empty battery is Eco whatever the load, so this is the one
+    /// decision a pass makes the same way on any machine running the test.
+    #[test]
+    fn a_pass_on_a_nearly_empty_battery_switches_to_eco() {
+        let machine = Machine::new("eco", true);
+        machine.supply(false, 5);
+        let module = auto_module(&machine);
+        let mut supply = supply::SupplyCache::new(false);
+
+        for _ in 0..3 {
+            one_pass(&module, &mut supply);
+        }
+
+        assert_eq!(module.mode(), PowerMode::Eco);
+        assert_ne!(machine.firmware_profile(), "balanced", "the firmware was not asked");
+    }
+
+    /// The cache is what saves the ACPI reads, so a pass must really serve
+    /// from it until told the supply changed - and then see the change.
+    #[test]
+    fn a_pass_trusts_the_held_supply_until_told_it_changed() {
+        let machine = Machine::new("cache", true);
+        machine.supply(false, 80);
+        let module = auto_module(&machine);
+        let mut supply = supply::SupplyCache::new(true);
+
+        one_pass(&module, &mut supply);
+        assert_eq!(supply.read().on_battery, Some(true));
+
+        machine.supply(true, 80); // the cable goes in
+        one_pass(&module, &mut supply);
+        assert_eq!(
+            supply.read().on_battery,
+            Some(true),
+            "re-read the supply with no event to say it changed"
+        );
+
+        supply.invalidate(); // what the kernel's uevent does
+        one_pass(&module, &mut supply);
+        assert_eq!(
+            supply.read().on_battery,
+            Some(false),
+            "an event did not make the next pass see the new source"
+        );
+    }
+
+    /// The regression this guards: a switch the firmware refuses is decided
+    /// again on every pass the conditions hold, and each time the backends
+    /// were asked (processes started) before it was found not worth trying.
+    #[test]
+    fn a_refused_switch_does_not_ask_the_backends_again() {
+        let machine = Machine::new("refused", false); // no firmware profile
+        machine.supply(false, 5);
+        let module = auto_module(&machine);
+        let mut supply = supply::SupplyCache::new(false);
+
+        for _ in 0..3 {
+            one_pass(&module, &mut supply);
+        }
+        assert!(
+            lock(&module.state).refused_auto.is_some(),
+            "nothing could be applied, so the switch should be on record as refused"
+        );
+        let asked = machine.backends_asked();
+        assert!(asked > 0, "the attempt itself reads the backends once");
+
+        for _ in 0..5 {
+            one_pass(&module, &mut supply);
+        }
+        assert_eq!(
+            machine.backends_asked(),
+            asked,
+            "a pass asked the backends about a switch it had already been refused"
+        );
+    }
+
     /// `pyren-check` and every test here build a module with nobody
     /// listening. Publishing into that must be a no-op, not a panic.
     #[test]
