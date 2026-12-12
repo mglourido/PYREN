@@ -8,9 +8,13 @@
 //!
 //! To the root of the cgroup v2 tree, which is the one place that sees
 //! every socket on the machine without moving any process anywhere - the
-//! thing that ruled out matching on cgroups from `nftables`. They attach
-//! with `BPF_F_ALLOW_MULTI`, so systemd's own per-unit programs further
-//! down the tree keep running beside them.
+//! thing that ruled out matching on cgroups from `nftables`. A `bpf_link`
+//! on a cgroup is always "allow multiple" - the kernel adds that itself -
+//! so systemd's own per-unit programs further down the tree keep running
+//! beside them. The flag must *not* be passed: the kernel refuses any flag
+//! on link creation but ordering ones (`EINVAL` on 6.12, and
+//! `BPF_F_ALLOW_MULTI` is not in the current kernel's mask either), which
+//! is what made every attach fail with "Invalid argument".
 //!
 //! Each attachment is a `bpf_link` held by a file descriptor in this
 //! process. When the daemon exits - cleanly or not - the kernel closes the
@@ -87,14 +91,21 @@ impl BpfKernel {
     fn attach() -> Result<Self, String> {
         let mut ebpf = Ebpf::load(OBJECT).map_err(|e| describe(&e))?;
         let cgroup = File::open(CGROUP_ROOT).map_err(|e| format!("{CGROUP_ROOT}: {e}"))?;
-        let mode = CgroupAttachMode::AllowMultiple;
+        // No flags: see the module comment. aya turns `AllowMultiple` into
+        // `BPF_F_ALLOW_MULTI` and hands it to `bpf_link_create`, which the
+        // kernel rejects. `Single` is flags 0, and a link is multi anyway.
+        let mode = CgroupAttachMode::Single;
 
         // Ownership first: a packet hook that runs before any socket has
         // an owner only lets traffic through uncounted, but there is no
         // reason to start with a window of it.
         let program: &mut CgroupSock = program_named(&mut ebpf, "pyren_sock_create")?;
-        program.load().map_err(|e| describe(&e))?;
-        program.attach(&cgroup, mode).map_err(|e| describe(&e))?;
+        program
+            .load()
+            .map_err(|e| format!("pyren_sock_create: {}", describe(&e)))?;
+        program
+            .attach(&cgroup, mode)
+            .map_err(|e| format!("pyren_sock_create: {}", describe(&e)))?;
 
         for name in [
             "pyren_connect4",
@@ -103,8 +114,12 @@ impl BpfKernel {
             "pyren_sendmsg6",
         ] {
             let program: &mut CgroupSockAddr = program_named(&mut ebpf, name)?;
-            program.load().map_err(|e| describe(&e))?;
-            program.attach(&cgroup, mode).map_err(|e| describe(&e))?;
+            program
+                .load()
+                .map_err(|e| format!("{name}: {}", describe(&e)))?;
+            program
+                .attach(&cgroup, mode)
+                .map_err(|e| format!("{name}: {}", describe(&e)))?;
         }
 
         for (name, direction) in [
@@ -112,10 +127,12 @@ impl BpfKernel {
             ("pyren_ingress", CgroupSkbAttachType::Ingress),
         ] {
             let program: &mut CgroupSkb = program_named(&mut ebpf, name)?;
-            program.load().map_err(|e| describe(&e))?;
+            program
+                .load()
+                .map_err(|e| format!("{name}: {}", describe(&e)))?;
             program
                 .attach(&cgroup, direction, mode)
-                .map_err(|e| describe(&e))?;
+                .map_err(|e| format!("{name}: {}", describe(&e)))?;
         }
 
         let traffic = ebpf
