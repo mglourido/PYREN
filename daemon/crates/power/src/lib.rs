@@ -49,6 +49,7 @@ mod auto;
 mod backend;
 mod limits;
 mod supply;
+mod supply_events;
 mod watch;
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -977,19 +978,32 @@ fn spawn_supervisor(
     announce: Announcer,
     sensors: Sensors,
 ) {
-    std::thread::spawn(move || loop {
-        // One pass at a time behind `catch_unwind`: a panic in a sensor
-        // read or a parse must cost one tick, not auto-switching for the
-        // rest of the daemon's life. The lock recovers from poisoning, so
-        // the state a panicking pass held is still usable.
-        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            supervise_once(&state, &store, &paths, &announce, &sensors)
-        }));
-        let interval = pass.unwrap_or_else(|_| {
-            log_warn!("power supervisor pass panicked; carrying on at the next tick");
-            Duration::from_secs(lock(&state).config.auto.interval_secs.max(1))
-        });
-        std::thread::sleep(interval);
+    std::thread::spawn(move || {
+        // Listening for the supply changing is what lets a pass skip the
+        // ACPI reads of the adapter and battery; see `supply_events`.
+        let events = supply_events::SupplyEvents::open();
+        let mut supply = supply::SupplyCache::new(events.is_some());
+        loop {
+            // One pass at a time behind `catch_unwind`: a panic in a sensor
+            // read or a parse must cost one tick, not auto-switching for the
+            // rest of the daemon's life. The lock recovers from poisoning, so
+            // the state a panicking pass held is still usable.
+            let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                supervise_once(&state, &store, &paths, &announce, &sensors, &mut supply)
+            }));
+            let interval = pass.unwrap_or_else(|_| {
+                log_warn!("power supervisor pass panicked; carrying on at the next tick");
+                Duration::from_secs(lock(&state).config.auto.interval_secs.max(1))
+            });
+            match &events {
+                Some(events) => {
+                    if events.wait(interval) {
+                        supply.invalidate();
+                    }
+                }
+                None => std::thread::sleep(interval),
+            }
+        }
     });
 }
 
@@ -1000,6 +1014,7 @@ fn supervise_once(
     paths: &limits::LimitPaths,
     announce: &Announcer,
     sensors: &Sensors,
+    supply_cache: &mut supply::SupplyCache,
 ) -> Duration {
     let (interval, decision, on_battery) = {
         let mut guard = lock(state);
@@ -1008,7 +1023,7 @@ fn supervise_once(
         if !guard.config.auto.enabled {
             (interval, None, None)
         } else {
-            let supply = PowerSupplyState::read();
+            let supply = supply_cache.read();
             let inputs = AutoInputs::sample(supply.on_battery, supply.battery_percent, sensors);
             let current = guard.mode;
             let config = guard.config.auto.clone();

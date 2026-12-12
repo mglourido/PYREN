@@ -343,6 +343,7 @@ dependencies = [
 name = "pyren-power"
 version = "0.4.1"
 dependencies = [
+ "libc",
  "pyren-config",
  "pyren-core",
  "pyren-fan",

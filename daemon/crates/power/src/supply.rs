@@ -1,6 +1,7 @@
 //! Mains/battery state, from `/sys/class/power_supply`.
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -93,4 +94,81 @@ fn read_trimmed(dir: &std::path::Path, name: &str) -> Option<String> {
     let value = fs::read_to_string(dir.join(name)).ok()?;
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// The longest a held reading is trusted without the kernel having
+/// announced a change. A battery driver that moves its level without a
+/// uevent is read again at least this often.
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(60);
+
+/// A reading held between supervisor passes, so the slow ACPI reads happen
+/// when the supply changed and not on every tick.
+///
+/// Only trusted when something is listening for changes (`listening`);
+/// otherwise every call reads, which is how the supervisor behaved before.
+pub(crate) struct SupplyCache {
+    listening: bool,
+    held: Option<(PowerSupplyState, Instant)>,
+}
+
+impl SupplyCache {
+    pub(crate) fn new(listening: bool) -> Self {
+        Self {
+            listening,
+            held: None,
+        }
+    }
+
+    /// The kernel said the supply changed: read it again next time.
+    pub(crate) fn invalidate(&mut self) {
+        self.held = None;
+    }
+
+    pub(crate) fn read(&mut self) -> PowerSupplyState {
+        if self.listening {
+            if let Some((state, at)) = &self.held {
+                if at.elapsed() < MAX_AGE {
+                    return state.clone();
+                }
+            }
+        }
+        let state = PowerSupplyState::read();
+        self.held = Some((state.clone(), Instant::now()));
+        state
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_deaf_cache_always_reads() {
+        let mut cache = SupplyCache::new(false);
+        cache.read();
+        let first = cache.held.as_ref().unwrap().1;
+        std::thread::sleep(Duration::from_millis(5));
+        cache.read();
+        assert!(cache.held.as_ref().unwrap().1 > first);
+    }
+
+    #[test]
+    fn a_listening_cache_holds_until_told_or_old() {
+        let mut cache = SupplyCache::new(true);
+        cache.read();
+        let first = cache.held.as_ref().unwrap().1;
+        std::thread::sleep(Duration::from_millis(5));
+        cache.read();
+        assert_eq!(cache.held.as_ref().unwrap().1, first, "re-read without cause");
+
+        cache.invalidate();
+        cache.read();
+        assert!(cache.held.as_ref().unwrap().1 > first, "not re-read after a change");
+
+        let (state, _) = cache.held.take().unwrap();
+        cache.held = Some((state, Instant::now() - MAX_AGE - Duration::from_secs(1)));
+        let stale = cache.held.as_ref().unwrap().1;
+        cache.read();
+        assert!(cache.held.as_ref().unwrap().1 > stale, "an old reading was trusted");
+    }
 }
