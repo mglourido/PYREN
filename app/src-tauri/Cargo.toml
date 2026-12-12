@@ -44,6 +44,10 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Only to hand Tauri a smaller runtime than its default, which starts one
+# worker per CPU: see `small_async_runtime` in lib.rs. Tauri already
+# depends on tokio 1, so this adds no new crate.
+tokio = { version = "1", features = ["rt-multi-thread"] }
 # For the group checks in `admin`: the group database and the groups this
 # session actually carries are different questions, and only the kernel can
 # answer the second.

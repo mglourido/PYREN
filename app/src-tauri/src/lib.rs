@@ -1149,9 +1149,29 @@ fn watch_daemon_events(app: tauri::AppHandle) {
     });
 }
 
+/// Gives Tauri a two-worker runtime in place of its default.
+///
+/// Left alone, Tauri builds a tokio runtime with one worker thread per CPU:
+/// sixteen on a 16-thread laptop. This app's async work is a handful of
+/// commands and the daemon's event stream, all of it waiting on I/O, so the
+/// extra workers only cost stacks and scheduler bookkeeping. Must run
+/// before anything touches `tauri::async_runtime`, which panics if a
+/// runtime is set twice. The runtime is leaked on purpose: Tauri keeps only
+/// its handle, and dropping the runtime would stop every task on it.
+fn small_async_runtime() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("could not start the async runtime");
+    tauri::async_runtime::set(runtime.handle().clone());
+    std::mem::forget(runtime);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     workaround_webkit_dmabuf();
+    small_async_runtime();
 
     tauri::Builder::default()
         // Must be the first plugin registered. A second `pyren` launch hands
